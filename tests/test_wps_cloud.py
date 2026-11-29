@@ -1768,6 +1768,64 @@ def test_scientific_display_no_longer_hides_the_incident_customer():
     assert person_key(grid[(2, 0)], grid[(2, 2)]) == ("mer", "159678999961")
 
 
+def test_read_grid_supports_new_range_cell_fields():
+    """2026-11-29 事故回归：新接口的格子只带 ``rowFrom``/``colFrom``。
+
+    旧解析只认 ``originRow``/``originCol``（缺省 0），会把整张表压成 (0,0)：
+    表头读成空 → 找不到目标日期列 → 「云端表里没有 X.Y 这一列」。
+    """
+    cli = _RawResponseCli({"detail": {"rangeData": [
+        {"rowFrom": 1, "rowTo": 1, "colFrom": 0, "colTo": 0, "cellText": "名字"},
+        {"rowFrom": 1, "rowTo": 1, "colFrom": 74, "colTo": 74,
+         "cellText": "11.30周一"},
+        {"rowFrom": 2, "rowTo": 2, "colFrom": 0, "colTo": 0, "cellText": "沈衣"},
+    ]}})
+    grid = cli.read_grid("F1", 1, 0, 2, 0, 200)
+    assert grid[(1, 0)] == "名字"
+    assert grid[(1, 74)] == "11.30周一"      # 坐标不能塌成 (0,0)
+    assert grid[(2, 0)] == "沈衣"
+
+
+def test_read_grid_new_fields_keep_with_format_shape():
+    """``with_format=True`` 走同一条坐标解析：新字段下底色/文本仍按真实格子返回。"""
+    cli = _RawResponseCli({"detail": {"rangeData": [
+        {"rowFrom": 2, "rowTo": 2, "colFrom": 1, "colTo": 1, "cellText": "小",
+         "cell_background_color": "#FF92D050"},
+    ]}})
+    grid = cli.read_grid("F1", 1, 2, 2, 1, 1, with_format=True)
+    assert grid[(2, 1)]["text"] == "小"
+    assert grid[(2, 1)]["fill"] == "#FF92D050"
+
+
+def test_read_formulas_supports_new_range_cell_fields():
+    """公式读取同样不能只认 ``originRow``（否则回读校验读到的坐标全是 (0,0)）。"""
+    cli = _RawResponseCli({"detail": {"rangeData": [
+        {"rowFrom": 2, "rowTo": 2, "colFrom": 79, "colTo": 79,
+         "fmlaText": "=SUM(D3:J3)"},
+    ]}})
+    assert cli.read_formulas("F1", 1, 2, 2, 79, 79) == {(2, 79): "=SUM(D3:J3)"}
+
+
+def test_target_date_column_is_found_with_new_range_cell_fields():
+    """端到端回归：新响应字段下，表头能还原，目标日期列照常命中。"""
+    cli = _RawResponseCli({"detail": {"rangeData": [
+        {"rowFrom": 1, "colFrom": 0, "cellText": "名字"},
+        {"rowFrom": 1, "colFrom": 2, "cellText": "电话"},
+        {"rowFrom": 1, "colFrom": 50, "cellText": "11.29周日"},
+        {"rowFrom": 1, "colFrom": 74, "cellText": "11.30周一"},
+        {"rowFrom": 1, "colFrom": 75, "cellText": "类型"},
+        {"rowFrom": 1, "colFrom": 80, "cellText": "备注"},
+    ]}})
+    grid = cli.read_grid("F1", 1, 0, 2, 0, 200)
+    header = {col: text for (row, col), text in grid.items()
+              if row == wc.HEADER_ROW - 1}
+    date_lo, date_hi = wc.date_region({"phone": 3, "type": 76})
+    found = wc.find_target_column(header, dt.date(2026, 11, 30),
+                                  col_from=date_lo, col_to=date_hi)
+    assert found is not None and found[0] == 74
+    assert "11.30" in found[1]
+
+
 def test_new_customer_phone_is_written_as_text_so_it_displays_as_filled():
     """新客户电话格按文本写：云端显示/回读都保持客户填的原样（12 位不截断）。"""
     cli = FakeCli(make_grid(BASE_HEADER, [{0: "老人", 2: "111", 7: "3"}]))

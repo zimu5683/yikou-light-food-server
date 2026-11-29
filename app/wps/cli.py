@@ -341,14 +341,36 @@ class KdocsCli:
             text = self._cell_text(cell)
             if text == "":
                 continue
+            key = self._cell_origin(cell)
             if with_format:
-                key = (int(cell.get("originRow", 0)), int(cell.get("originCol", 0)))
                 grid[key] = {"text": text,
                              "fill": (cell.get("cell_background_color")
                                       or cell.get("fill") or "")}
                 continue
-            grid[(int(cell.get("originRow", 0)), int(cell.get("originCol", 0)))] = text
+            grid[key] = text
         return grid
+
+    @staticmethod
+    def _cell_origin(cell: Mapping[str, Any]) -> tuple[int, int]:
+        """单元格的 ``(0-based 行, 0-based 列)``，兼容两种接口响应字段。
+
+        * 旧响应（2026-09 及以前）：``originRow`` / ``originCol``；
+        * 新响应（2026-11 起）：``rowFrom`` / ``colFrom``，旧字段整体消失。
+
+        只认旧字段会让**每个格子都落到 (0,0)**：表头读成空、日期列找不到、
+        人也匹配不上（2026-11-29 事故，WPS 平台接口升级）。因此两种都必须认，
+        且缺失时退回 0 的行为保持不变（老响应/异常数据不应抛错）。
+        """
+        row = cell.get("originRow")
+        if row is None:
+            row = cell.get("rowFrom", 0)
+        col = cell.get("originCol")
+        if col is None:
+            col = cell.get("colFrom", 0)
+        try:
+            return int(row or 0), int(col or 0)
+        except (TypeError, ValueError):
+            return 0, 0
 
     @staticmethod
     def _cell_text(cell: Mapping[str, Any]) -> str:
@@ -406,7 +428,7 @@ class KdocsCli:
             "range": {"rowFrom": row_from, "rowTo": row_to,
                       "colFrom": col_from, "colTo": col_to}})
         cells = (data.get("detail") or {}).get("rangeData") or {}
-        return {(int(c.get("originRow", 0)), int(c.get("originCol", 0))): str(c["fmlaText"])
+        return {self._cell_origin(c): str(c["fmlaText"])
                 for c in cells if isinstance(c, dict) and c.get("fmlaText")}
 
     # ---- 格式 ----
