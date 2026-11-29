@@ -740,6 +740,101 @@ def test_run_job_writes_pending_addresses_after_certain_orders(tmp_path, monkeyp
     assert [item["order_numbers"] for item in items] == [["W2"], ["W1"]]
 
 
+def test_run_job_clears_weekday_sheet_before_writing(tmp_path, monkeypatch):
+    """周表写前先清空：上一轮的行不能残留，其它周表保持原样（2026-11 需求）。"""
+    import json
+    import threading
+
+    from openpyxl import load_workbook
+
+    from app.order import runner as automod
+    from app.order.excel_io import _weekday_sheet_name
+    from app.order.runner import run_job
+    from app.order.templates import write_order_template
+
+    today = dt.date.today()
+    date_text = today.isoformat()
+    excel = tmp_path / "排单.xlsx"
+    report = tmp_path / "pending_addresses.json"
+    write_order_template(excel)
+
+    target_day = _weekday_sheet_name(today)
+    other_day = next(day for day in automod.WEEKDAYS if day != target_day)
+    wb = load_workbook(excel)
+    stale = wb[target_day]
+    stale.append(["OLD-A", "上一轮的人", "大西", "13800000000", "经济", 1])
+    stale.append(["OLD-B", "上一轮的人2", "A5", "13900000000", "经济", 1])
+    wb[other_day].append(["KEEP", "别的周表", "小", "13700000000", "经济", 1])
+    wb.save(excel)
+    wb.close()
+
+    class FakeConfig:
+        excel_path = str(excel)
+        target_url = "https://example.com"
+        phone_number = "13900000000"
+        order_date = date_text
+
+    addresses = {
+        "2": "浙江农林大学东湖校区 A5 506",
+        "1": "浙江农林大学东湖校区 B2号楼 b1-2外卖柜",
+    }
+
+    def api_get(path: str) -> dict:
+        if "/channel/order?" in path and "pageNo=1" in path:
+            return {"data": {"list": [
+                {"id": oid, "pickNo": f"W{oid}", "storeId": "1",
+                 "created_at": f"{date_text} 10:00:00", "state": 6}
+                for oid in ("2", "1")
+            ], "total": 2}}
+        for oid, address in addresses.items():
+            if f"/channel/order/{oid}" in path:
+                return {"data": {
+                    "id": oid,
+                    "address": {"contact": f"顾客{oid}", "mobile": "13800000000",
+                                "address": address},
+                    "goods": [{"name": "单点经济餐（午餐）", "num": 1}],
+                }}
+        return {"data": {}}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def login(self):
+            pass
+
+        def get_json(self, path):
+            return api_get(path)
+
+    monkeypatch.setattr(automod, "AdminApiClient", FakeClient)
+    monkeypatch.setattr(automod, "load_aliases", lambda: {})
+    monkeypatch.setattr(automod, "aliases_path", lambda: tmp_path / "address_aliases.json")
+    monkeypatch.setattr(
+        automod, "write_pending",
+        lambda items, target_date: report.write_text(
+            json.dumps({"target_date": str(target_date), "items": items}, ensure_ascii=False),
+            encoding="utf-8",
+        ) or report,
+    )
+
+    result = run_job(FakeConfig(), None, threading.Event(), password="pw")
+    assert result["processed"] == 2
+    assert result["found"] == 2
+
+    wb = load_workbook(excel)
+    day_sheet = wb[target_day]
+    written = [day_sheet.cell(row, 1).value for row in range(3, day_sheet.max_row + 1)
+               if day_sheet.cell(row, 1).value not in (None, "")]
+    assert sorted(written) == ["W1", "W2"]          # 只剩本轮写入的行
+    assert all(value not in {"OLD-A", "OLD-B"} for value in written)
+    assert day_sheet.cell(1, 1).value == "中餐"      # 标题保留
+    assert day_sheet.cell(2, 1).value == "订单"      # 表头保留
+    other_sheet = wb[other_day]
+    kept = [other_sheet.cell(row, 1).value for row in range(1, other_sheet.max_row + 1)]
+    assert "KEEP" in kept                            # 别的周表没被清
+    wb.close()
+
+
 def test_run_job_manual_pending_address_override_and_sort(tmp_path, monkeypatch):
     """待确认地址可在写表前手动填写；填写后视为确定点并参与地址排序。"""
     import json
@@ -998,6 +1093,46 @@ def test_clear_campus_sub_sheets_empty_sheet_not_reported():
     ws["A1"] = "医学院中餐"
     ws.append(["订单", "姓名", "地址", "电话"])
     assert clear_campus_sub_sheets(wb) == []
+
+
+def test_clear_weekday_sheet_clears_only_the_next_weekday():
+    """周表每次写前清空：只清本次要写的那张（次日周几），标题/表头保留。"""
+    from openpyxl import Workbook
+    from app.order.excel_io import clear_weekday_sheet
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "周一"
+    ws.merge_cells("A1:F1")
+    ws["A1"] = "中餐"
+    ws.append(["订单", "姓名", "地址", "电话", "餐种", "餐次"])
+    ws.append(["W1", "张三", "大西", "138", "经济", 1])
+    ws.append(["W2", "李四", "A5", "139", "经济", 1])
+    other = wb.create_sheet("周二")
+    other.append(["中餐"])
+    other.append(["订单"])
+    other.append(["KEEP", "留在别的周表", "小", "137", "经济", 1])
+
+    cleared = clear_weekday_sheet(wb, today=dt.date(2026, 11, 29))  # 周日 → 写「周一」
+    assert cleared == ["周一"]
+    assert ws.max_row == 2                    # 旧数据行整行删除，尾部收缩
+    assert ws["A1"].value == "中餐"          # 三区块标题不动
+    assert ws.cell(2, 1).value == "订单"      # 表头不动
+    assert ws.cell(3, 1).value is None
+    assert ws.cell(4, 1).value is None
+    assert other.cell(3, 1).value == "KEEP"   # 别的周表不动
+
+
+def test_clear_weekday_sheet_empty_or_missing_is_noop():
+    from openpyxl import Workbook
+    from app.order.excel_io import clear_weekday_sheet
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "周一"
+    ws.append(["中餐"])                       # 只有标题、没有数据
+    assert clear_weekday_sheet(wb, today=dt.date(2026, 11, 29)) == []   # 周一 表
+    assert clear_weekday_sheet(wb, today=dt.date(2026, 11, 30)) == []   # 周二 表不存在
 
 
 def test_sort_handles_gap_rows_and_compacts():

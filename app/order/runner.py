@@ -25,6 +25,7 @@ from app.order.excel_io import (
     _MANUAL_CAMPUS_TO_BASE, _historical_sheet_name, _load_order_workbook,
     _manual_address_base_sheet, _pending_report_items, _prepare_order_address,
     _save_workbook_with_retry, _write_historical_order, _write_order, _write_unrouted_order,
+    clear_weekday_sheet,
 )
 from app.order.formatting import (
     _format_address_change, _format_order_meals, _format_order_summary,
@@ -339,9 +340,12 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
                   "仅追加到历史日期表")
         else:
             # 每次写入前先清空各校区子表第 2 行后的旧数据，避免新旧混排。
+            # 周表也一样：只清**本次要写的那一张**周表（次日周几）第 2 行后的旧数据，
+            # 否则每天早上看的那张周表会一周周往上堆（2026-11 用户反馈）。
             # 清空失败必须整体中止，绝不继续追加后保存污染结果。
             try:
                 cleared = clear_campus_sub_sheets(wb)
+                cleared_days = clear_weekday_sheet(wb, today=today)
             except Exception as exc:
                 abort_reason = "clear_failed"
                 _emit(progress_callback,
@@ -349,6 +353,9 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
                 return
             if cleared:
                 _emit(progress_callback, f"已清空 {len(cleared)} 张校区子表旧数据")
+            if cleared_days:
+                _emit(progress_callback,
+                      f"已清空周表旧数据：{'、'.join(cleared_days)}")
 
         # 清空成功或历史模式后，逐单写入；写入途中若取消，同样放弃保存。
         for order in certain_orders:

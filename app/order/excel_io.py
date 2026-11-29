@@ -17,6 +17,62 @@ from app.order.parsing import get_address_base_sheet_name, meal_type_label, orde
 
 WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+#: 周表第 1 行是三区块标题（中餐/晚餐/总餐），第 2 行才是表头，数据从第 3 行开始。
+_WEEKDAY_HEADER_ROWS = 2
+
+#: 周表数据区覆盖的列数（A~S：中餐 A~F／晚餐 G~L／总餐 N~S）。
+_WEEKDAY_LAST_COL = 19
+
+
+def _weekday_sheet_name(today: _dt.date | None = None) -> str:
+    """本次要写入的周表名：表里记的是**次日**的周几（周日跑写「周一」）。"""
+    return WEEKDAYS[((today or _dt.date.today()).weekday() + 1) % 7]
+
+
+def clear_weekday_sheet(workbook: Any, *, today: _dt.date | None = None,
+                        log: Callable[[str], Any] | None = None) -> list[str]:
+    """清空本次要写的周表第 3 行起的数据，返回被清空的表名列表。
+
+    周表（周一~周日）按「次日周几」汇总当天全部订单：中餐 A~F、晚餐 G~L、
+    总餐 N~S。写入是**从第 3 行起追加**的，所以不清就会一周周往上堆
+    （2026-11 用户反馈：周表数据一直堆积）。每次运行只清**本次真正要写的那一张**
+    周表，第 1 行三区块标题、第 2 行表头保持不动；其它周表不碰（它们各自被写到
+    的那一轮再清）。
+
+    与 ``clear_campus_sub_sheets`` 一致：删除整行（而非仅置空单元格），否则
+    ``max_row`` 不收缩、下次写入仍从旧尾部续写。数据区若有合并单元格则退化为
+    逐格置空并提示（删行会破坏合并关系）。
+    """
+    if log is None:
+        log = lambda _message: None  # noqa: E731
+    day = _weekday_sheet_name(today)
+    sheet = workbook[day] if day in workbook.sheetnames else None
+    if sheet is None or sheet.max_row <= _WEEKDAY_HEADER_ROWS:
+        return []
+    data_rows = sum(
+        1 for row in range(_WEEKDAY_HEADER_ROWS + 1, sheet.max_row + 1)
+        if any(sheet.cell(row, col).value not in (None, "")
+               for col in range(1, sheet.max_column + 1))
+    )
+    if not data_rows:
+        return []
+    if any(rng.min_row >= _WEEKDAY_HEADER_ROWS + 1 for rng in sheet.merged_cells.ranges):
+        # 罕见：用户在周表数据区手加了合并，删行会破坏合并关系，退化为逐格置空。
+        for row in range(_WEEKDAY_HEADER_ROWS + 1, sheet.max_row + 1):
+            for col in range(1, max(sheet.max_column, _WEEKDAY_LAST_COL) + 1):
+                cell = sheet.cell(row, col)
+                if cell.value in (None, ""):
+                    continue
+                try:
+                    cell.value = None
+                except AttributeError:
+                    continue  # 合并区从格只读，跳过以不断开合并关系。
+        log(f"{day}：已清空旧数据（{data_rows} 行，含合并区仅置空）")
+        return [day]
+    sheet.delete_rows(_WEEKDAY_HEADER_ROWS + 1, sheet.max_row - _WEEKDAY_HEADER_ROWS)
+    log(f"{day}：已清空旧数据（{data_rows} 行）")
+    return [day]
+
 HISTORICAL_SHEET_HEADERS = (
     "取单号", "姓名", "地址", "电话", *WEEKDAYS, "餐别", "经济/豪华", "总餐次",
 )
@@ -61,7 +117,7 @@ def _write_order(wb: Any, order: OrderInfo, meal: MealInfo, meal_type: str,
     base = order.address_base_sheet
     if not base:
         return
-    weekday = WEEKDAYS[(today.weekday() + 1) % 7]
+    weekday = _weekday_sheet_name(today)
     weekday_sheet = wb[weekday] if weekday in wb.sheetnames else wb.create_sheet(weekday)
     target_name = order_sheet_name(base, meal_type)
     target = wb[target_name] if target_name in wb.sheetnames else wb.create_sheet(target_name)
