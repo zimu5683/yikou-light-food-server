@@ -55,10 +55,29 @@ WPS 平台接口升级后，`sheet get-range-data` 返回的每个格子只带 `
 
 ### 发布
 
-- 版本号 3.6.28 → **3.6.29**（`app/__init__.py` 与 `android/version.properties` 同步，
-  `versionCode 3062900`）；
-- 提交：`fix(wps)` 读表字段兼容 + `fix(orders)` 周表写前清空；标签 `v3.6.29`；
-- 产物复核见下一条提交补记。
+- 版本号 `3.6.28 → 3.6.29`（`app/__init__.py` 与 `android/version.properties` 同步，
+  `versionCode 3062900`）；提交 `d2a8019`（fix(wps) 读表字段兼容）、`cd03ff5`
+  （fix(orders) 周表写前清空）、`e28ae53`（版本 + CHANGELOG）；标签 `v3.6.29` 指向 `e28ae53`；
+- `Tests`（main，run 46285362923）、`Android APK`（main，run 46285362871）、
+  `Android APK`（tag v3.6.29，run 46285405719）全部成功；发布 Release 的 job 同为 success；
+- Release `v3.6.29` 非草稿、非预发布（创建 2026-11-29T16:40:25Z / 发布 16:50:11Z），产物
+  `yikou-light-food-3.6.29-arm64.apk`（19,931,317 字节）与对应 `.apk.sha256`（124 字节）
+  均已上传；
+- 应用内更新检查（GitHub `/releases/latest`）已能看到 `v3.6.29` 与上述两个附件。
+
+### 发布产物实下载复核
+
+- 从 Release 直接下载 `yikou-light-food-3.6.29-arm64.apk`：**19,931,317 字节**，与附件
+  登记大小一致；`sha256` 为
+  `fec3f3ad22883c100d8119d9d96132472038aa2537c7840d3b0f0d9e5cd8a581`，与附件
+  `.apk.sha256` 逐字一致 —— 应用内更新校验拿到的就是这份值；
+- 包内 **114 个条目**：`classes.dex`、**14 个 arm64 原生库**、`assets/chaquopy/`（含
+  `app.imy` 739,373 字节与 `cacert.pem`）、`assets/runtime/cacert.pem` 齐全；
+- `AndroidManifest.xml`：`versionName=3.6.29`、`versionCode=3062900`、
+  `package=com.yikou.lightfood`、minSdk 26 / targetSdk 35（与 `version.properties` 一致）；
+- 签名：release keystore 由 `YIKOU_KEYSTORE_BASE64` 还原（构建日志确认）；签名证书 SHA-256
+  `e8e2b06daba6a6796cab8b610a18d179d9221225a7a38831a4802739ea72b9c5` 与 `v3.6.28` 完全一致，
+  覆盖安装升级无签名冲突。
 
 ## 3.6.28
 
