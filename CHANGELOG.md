@@ -48,8 +48,28 @@ WPS 云同步**上传提速**：一次完整上传的云端往返从**约 77 次
 
 ### 发布
 
-- 版本号 3.6.29 → **3.6.30**（`app/__init__.py` 与 `android/version.properties` 同步，
-  `versionCode 3063000`）；标签 `v3.6.30`；产物复核见下一条提交补记。
+- 版本号 `3.6.29 → 3.6.30`（`app/__init__.py` 与 `android/version.properties` 同步，
+  `versionCode 3063000`）；提交 `5ad0d43`（perf(wps) 上传提速）、`0e24795`
+  （版本 + CHANGELOG）；标签 `v3.6.30` 指向 `0e24795`；
+- `Tests`（main，run 46446872144）、`Android APK`（main，run 46446872150）、
+  `Android APK`（tag v3.6.30，run 46446923437）全部成功；发布 Release 的 job 同为 success；
+- Release `v3.6.30` 非草稿、非预发布（创建 2026-11-30T15:03:16Z / 发布 15:17:17Z），产物
+  `yikou-light-food-3.6.30-arm64.apk`（19,934,169 字节）与对应 `.apk.sha256`（124 字节）
+  均已上传；应用内更新检查（`/releases/latest`）已显示 `v3.6.30`。
+
+### 发布产物实下载复核
+
+- 从 Release 实下载 `yikou-light-food-3.6.30-arm64.apk`：**19,934,169 字节**；`sha256` 为
+  `9d940bb876aa6f139b289220396d6f0a9b70aa7f4aa3e77fac4309216cce7de6`，与附件
+  `.apk.sha256` 逐字一致；
+- 包内 **114 个条目**：`classes.dex`、**14 个 arm64 原生库**、`assets/chaquopy/`
+  （`app.imy` 742,069 字节）与 `assets/chaquopy/cacert.pem`、`assets/runtime/cacert.pem`
+  齐全；
+- `AndroidManifest.xml`：`versionName=3.6.30`、`versionCode=3063000`、
+  `package=com.yikou.lightfood`；
+- 签名：release keystore 由 `YIKOU_KEYSTORE_BASE64` 还原（构建日志确认）；签名证书
+  SHA-256 `e8e2b06daba6a6796cab8b610a18d179d9221225a7a38831a4802739ea72b9c5` 与
+  `v3.6.29` 完全一致，覆盖安装升级无签名冲突。
 
 ## 3.6.29
 
