@@ -131,6 +131,9 @@ class SheetPlan:
     sheet: str
     file_id: str
     drive_id: str = ""
+    #: 建计划时读到的 worksheet id（接口口径）。0 = 未知，执行时再查一次。
+    #: 带上它，写入阶段不必为了一个不会变的 id 再花一次云端往返（2026-11-30）。
+    worksheet_id: int = 0
     target_date: _dt.date | None = None
     target_col: int = 0
     target_header: str = ""

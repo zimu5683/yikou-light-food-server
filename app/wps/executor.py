@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Callable
 
@@ -21,6 +22,7 @@ from app.wps.common import (
     _argb_to_int,
     _as_int,
     _address_key,
+    cli_call_count,
     column_name,
     parse_date_header,
     format_sort_key,
@@ -576,34 +578,50 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
     没有远端 CAS，这一步只能缩小窗口，不能替代平台原子比较交换。
     """
     problems: list[str] = []
+    existing = [c for c in plan.changes if c.kind == "existing" and c.needs_write
+                and (c.cloud_row or c.cloud_before_rows)]
+    wanted_rows: list[int] = []
+    for change in existing:
+        row = int(change.cloud_row or 0)
+        if row <= 0:
+            # 旧计划没有 cloud_row 时退回按槽位取"排序前云端行号"
+            index = int(change.slot) - 1
+            if 0 <= index < len(change.cloud_before_rows):
+                row = int(change.cloud_before_rows[index])
+        if row > 0:
+            wanted_rows.append(row)
+
+    # 表头格与"这次要改的那几行"合并成**一次**矩形读取：以前是两次往返
+    # （表头 1 次 + 数据行 1 次）。App 里每次往返都要新起一个 proot 进程，
+    # 少一次就省一次固定开销。区域过大时退回原来的两次读，避免撞 5 万格上限。
+    verify_cols = [plan.columns.get("name") or 1,
+                   plan.columns.get("phone") or 3]
+    if plan.columns.get("total"):
+        verify_cols.append(plan.columns["total"])
+    if plan.target_col:
+        verify_cols.append(plan.target_col)
+    combined: dict[tuple[int, int], str] | None = None
+    if wanted_rows and plan.target_col:
+        lo_row = HEADER_ROW - 1                       # 0-based：表头行
+        hi_row = max(wanted_rows) - 1
+        width = max(verify_cols) - min(verify_cols) + 1
+        if (hi_row - lo_row + 1) * width <= 40000:
+            combined = cli.read_grid(plan.file_id, worksheet_id, lo_row, hi_row,
+                                     min(verify_cols) - 1, max(verify_cols) - 1)
     if plan.target_date and plan.target_col:
         wanted = (plan.target_date.month, plan.target_date.day)
-        header = cli.read_grid(plan.file_id, worksheet_id, HEADER_ROW - 1, HEADER_ROW - 1,
-                               plan.target_col - 1, plan.target_col - 1)
+        header = combined if combined is not None else cli.read_grid(
+            plan.file_id, worksheet_id, HEADER_ROW - 1, HEADER_ROW - 1,
+            plan.target_col - 1, plan.target_col - 1)
         text = str(header.get((HEADER_ROW - 1, plan.target_col - 1), "") or "")
         if parse_date_header(text) != wanted:
             problems.append(f"目标表头已变化：第 {plan.target_col} 列现在是「{text}」")
-    wanted_rows: list[int] = []
-    existing = [c for c in plan.changes if c.kind == "existing" and c.needs_write
-                and (c.cloud_row or c.cloud_before_rows)]
     if existing:
-        for change in existing:
-            row = int(change.cloud_row or 0)
-            if row <= 0:
-                # 旧计划没有 cloud_row 时退回按槽位取"排序前云端行号"
-                index = int(change.slot) - 1
-                if 0 <= index < len(change.cloud_before_rows):
-                    row = int(change.cloud_before_rows[index])
-            if row > 0:
-                wanted_rows.append(row)
         if wanted_rows:
             lo, hi = min(wanted_rows), max(wanted_rows)
-            cols = [plan.columns.get("name") or 1, plan.columns.get("phone") or 3]
-            if plan.columns.get("total"):
-                cols.append(plan.columns["total"])
-            cols.append(plan.target_col)
-            grid = cli.read_grid(plan.file_id, worksheet_id, lo - 1, hi - 1,
-                                 min(cols) - 1, max(cols) - 1)
+            grid = combined if combined is not None else cli.read_grid(
+                plan.file_id, worksheet_id, lo - 1, hi - 1,
+                min(verify_cols) - 1, max(verify_cols) - 1)
             for change in existing:
                 row = int(change.cloud_row or 0)
                 if row <= 0:
@@ -1055,24 +1073,33 @@ def _apply_one_plan(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
                 if formula_col:
                     verify_cols.add(formula_col)
         c_lo, c_hi = min(verify_cols) - 1, max(verify_cols) - 1
+        problems: list[str] = []
+        formula_back: dict[tuple[int, int], str] = {}
+        # 值 + 公式一次读回：接口的同一份响应里本来就同时有 cellText 与 fmlaText，
+        # 以前拆成两次往返（read_grid + read_formulas），在 App 里等于多花一次
+        # proot 进程开销。fake CLI 没有合并接口时退回两次读（测试替身兼容）。
+        combined_reader = getattr(cli, "read_grid_with_formulas", None)
+
+        def _read_back():
+            """优先一次读回值+公式；代理/测试替身没有合并实现时退回两次读。"""
+            if formula_cells and callable(combined_reader):
+                try:
+                    return combined_reader(
+                        plan.file_id, worksheet_id, lo, hi, c_lo, c_hi)
+                except AttributeError:
+                    pass
+            values = cli.read_grid(plan.file_id, worksheet_id, lo, hi, c_lo, c_hi)
+            formulas = (cli.read_formulas(plan.file_id, worksheet_id, lo, hi, c_lo, c_hi)
+                        if formula_cells else {})
+            return values, formulas
+
         try:
-            back = cli.read_grid(plan.file_id, worksheet_id, lo, hi, c_lo, c_hi)
+            back, formula_back = _read_back()
         except WpsCloudError as exc:
             reason = f"写入已完成，但回读校验失败（网络/接口问题）：{exc}"
             emit(f"[云同步] {plan.sheet} {reason}", "WARN")
             return {"status": "uncertain", "reason": reason, "uncertain": True,
                     "next_action": "manual_reconcile", "problems": []}
-        problems: list[str] = []
-        formula_back: dict[tuple[int, int], str] = {}
-        if formula_cells:
-            try:
-                formula_back = cli.read_formulas(
-                    plan.file_id, worksheet_id, lo, hi, c_lo, c_hi)
-            except WpsCloudError as exc:
-                reason = f"写入已完成，但公式回读校验失败：{exc}"
-                emit(f"[云同步] {plan.sheet} {reason}", "ERROR")
-                return {"status": "uncertain", "reason": reason, "uncertain": True,
-                        "next_action": "manual_reconcile", "problems": []}
         name_col = plan.columns.get("name") or 0
         for change in pending:
             if name_col:
@@ -1488,6 +1515,7 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
     """
     emit = log or (lambda _msg, _level="INFO": None)
     plan_list = list(plans)
+    calls_start = cli_call_count(cli)
     operation_id = new_operation_id()
     result: dict[str, Any] = {
         "status": "noop", "uncertain": False, "next_action": "", "reason": "",
@@ -1605,21 +1633,26 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
                                 "reason": guard, "uncertain": True,
                                 "next_action": "manual_reconcile", "problems": []}
             continue
-        try:
-            infos = cli.sheets_info(plan.file_id)
-        except WpsCloudError as exc:
-            reason = f"云端表信息读取失败：{exc}"
-            pre_items[index] = {"sheet": plan.sheet, "status": "failed",
-                                "reason": reason, "uncertain": False,
-                                "next_action": "repreview", "problems": []}
-            emit(f"[云同步] {plan.sheet} {reason}", "ERROR")
-            continue
-        if not infos:
-            pre_items[index] = {"sheet": plan.sheet, "status": "failed",
-                                "reason": "云端文件不可读", "uncertain": False,
-                                "next_action": "repreview", "problems": []}
-            continue
-        worksheet_id = int(infos[0].get("sheetId") or 1)
+        # worksheet id 在计划阶段已经读到（plan.worksheet_id），它不会变：
+        # 这里直接复用，省掉每张表一次「读工作表信息」的往返（2026-11-30 提速）。
+        # 老计划/手工构造的计划没有这个字段时，仍按原逻辑现查。
+        worksheet_id = int(getattr(plan, "worksheet_id", 0) or 0)
+        if worksheet_id <= 0:
+            try:
+                infos = cli.sheets_info(plan.file_id)
+            except WpsCloudError as exc:
+                reason = f"云端表信息读取失败：{exc}"
+                pre_items[index] = {"sheet": plan.sheet, "status": "failed",
+                                    "reason": reason, "uncertain": False,
+                                    "next_action": "repreview", "problems": []}
+                emit(f"[云同步] {plan.sheet} {reason}", "ERROR")
+                continue
+            if not infos:
+                pre_items[index] = {"sheet": plan.sheet, "status": "failed",
+                                    "reason": "云端文件不可读", "uncertain": False,
+                                    "next_action": "repreview", "problems": []}
+                continue
+            worksheet_id = int(infos[0].get("sheetId") or 1)
         record_key = f"{index}:{plan.sheet}:{plan.file_id}"
         runnable.append((index, plan, worksheet_id, record_key))
 
@@ -1645,6 +1678,7 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
             for index, plan, worksheet_id, record_key in runnable:
                 # 表间独立：某张表失败/结果未知**只影响它自己**，后续表照常执行；
                 # 连未预期的编程/数据异常也只把该表记成结果未知（见 _abort_sheet）。
+                sheet_started = time.perf_counter()
                 try:
                     item = _apply_one_plan(cli, plan, worksheet_id,
                                            journal=journal, operation_id=operation_id,
@@ -1737,6 +1771,7 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
                                  manual_required=manual_required,
                                  cloud_checked=bool(item.get("cloud_checked", False)),
                                  evidence=str(item.get("evidence") or "local_journal"))
+                item.setdefault("elapsed_s", round(time.perf_counter() - sheet_started, 1))
                 pre_items[index] = item
                 # 注意：这里**不**因某张表 uncertain 而停掉后续表 ——
                 # 闸门与回滚各自按表设限，后面的表照常执行（表间独立上传）。
@@ -1805,6 +1840,11 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
                            "uncertain": any_uncertain,
                            "sheets": len(result_sheets),
                            "next_action": next_action})
+    if result_sheets:
+        calls_used = cli_call_count(cli) - calls_start
+        spent = sum(float(item.get("elapsed_s") or 0) for item in result_sheets)
+        emit(f"[云同步] 写入阶段：{len(result_sheets)} 张表 / 云端调用 {calls_used} 次"
+             f" / 耗时合计 {spent:.1f} 秒")
     if any_uncertain:
         emit("[云同步] 存在结果不确定的表：请按日志核对云端实际值，"
              "不要直接重复提交；确认后再重新预览", "ERROR")

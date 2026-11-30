@@ -181,8 +181,10 @@ def test_call_count_and_arguments_unchanged():
     serial, scli, sheets = _run(1)
     parallel, pcli, _ = _run(2)
     assert sorted(pcli.calls) == sorted(scli.calls)
-    # 每张表 3 次：sheets_info + read_grid + read_fmt。
-    assert len(pcli.calls) == len(sheets) * 3
+    # 每张表 2 次：sheets_info + read_grid。
+    # （2026-11-30 提速：没有新客户时不再读"带格式整表"；有新客户时仍会多读一次，
+    #   那次读的参数由 test_wps_cloud 的格式用例覆盖。）
+    assert len(pcli.calls) == len(sheets) * 2
 
     for kind, fid, *rest in pcli.calls:
         fid = fid  # 仅用于报错信息
@@ -192,8 +194,7 @@ def test_call_count_and_arguments_unchanged():
             # (worksheet_id, row_from, row_to, col_from, col_to)
             assert tuple(rest) == (1, 0, 200, 0, 60), (kind, rest)
         else:
-            # 学格式那次只读「姓名列 ~ 备注列」：name_col=1, remark_col=12
-            assert tuple(rest) == (1, 2, 200, 0, 11), (kind, rest)
+            raise AssertionError(f"没有新客户时不该再有其它读调用：{kind} {rest}")
 
 
 def test_sheets_without_file_id_are_skipped_without_any_call():
@@ -208,7 +209,7 @@ def test_sheets_without_file_id_are_skipped_without_any_call():
 
     assert [p.sheet for p in plans] == ["东湖中餐", "衣锦中餐"]
     assert all(call[1] != "幽灵表" for call in cli.calls)
-    assert len(cli.calls) == 2 * 3
+    assert len(cli.calls) == 2 * 2   # 每张表 2 次（没有新客户，不读格式）
 
 
 def test_empty_local_orders_returns_empty_and_makes_no_call():
@@ -221,7 +222,7 @@ def test_empty_local_orders_returns_empty_and_makes_no_call():
 
 def test_single_sheet_uses_sequential_path():
     plans, cli, _ = _run(2, n_sheets=1)
-    assert len(plans) == 1 and len(cli.calls) == 3
+    assert len(plans) == 1 and len(cli.calls) == 2
     assert cli.max_inflight == 1, "单表不该起线程池"
 
 
@@ -238,7 +239,7 @@ def test_reads_actually_overlap():
     """并发的**确定性**证据：同一时刻有 ≥2 个请求在途（不依赖任何计时）。"""
     _, cli, sheets = _run(2, delay=0.05)
 
-    assert len(cli.calls) == len(sheets) * 3, "先把读数钉住"
+    assert len(cli.calls) == len(sheets) * 2, "先把读数钉住"
     assert cli.max_inflight >= 2, "并发度没有生效，仍在串行读"
     assert cli.max_inflight <= 2, "同时在途数不该超过配置的并发度"
 

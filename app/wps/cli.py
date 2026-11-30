@@ -136,6 +136,10 @@ class KdocsCli:
         self.path = find_cli(cli_path)
         self.timeout = timeout
         self.token = token or os.environ.get("KINGSOFT_DOCS_TOKEN")
+        #: 本实例一共发起过多少次 kdocs-cli 调用（含重试 attempt）。
+        #: 一次云同步 = 几十次调用 × App 每次新起 proot 进程的固定开销，
+        #: 日志里报出来才能判断“慢”是调用次数还是平台本身变慢（2026-11-30）。
+        self.call_count = 0
 
     # ---- 底层 ----
 
@@ -161,6 +165,7 @@ class KdocsCli:
         raise last_error
 
     def _run_once(self, *args: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self.call_count += 1
         # APK 内置模式：命令行、proot、DNS/CA、保留 token 都由 Kotlin 处理。
         if android_runtime.is_android():
             try:
@@ -349,6 +354,39 @@ class KdocsCli:
                 continue
             grid[key] = text
         return grid
+
+    def read_grid_with_formulas(self, file_id: str, worksheet_id: int,
+                                row_from: int, row_to: int,
+                                col_from: int, col_to: int,
+                                ) -> tuple[dict[tuple[int, int], str],
+                                           dict[tuple[int, int], str]]:
+        """一次请求同时取回**值文本**与**公式本体**（回读校验用）。
+
+        接口的单格响应本来就同时带 ``cellText``（显示值）和 ``fmlaText``（公式），
+        以前回读校验要连读两遍同一区域（``read_grid`` + ``read_formulas``），
+        白白多一次往返 —— APK 里每次往返都要新起一个 proot 进程，代价很实。
+        """
+        data = self._run("sheet", "get-range-data", params={
+            "file_id": file_id, "worksheet_id": worksheet_id,
+            "range": {"rowFrom": row_from, "rowTo": row_to,
+                      "colFrom": col_from, "colTo": col_to}})
+        if not isinstance(data, dict) or not isinstance(data.get("detail"), dict):
+            raise WpsCloudError(
+                f"表格内容读取失败（file_id={file_id}）：{str(data)[:200]}")
+        cells = data["detail"].get("rangeData") or []
+        grid: dict[tuple[int, int], str] = {}
+        formulas: dict[tuple[int, int], str] = {}
+        for cell in cells:
+            if not isinstance(cell, dict):
+                continue
+            key = self._cell_origin(cell)
+            text = self._cell_text(cell)
+            if text != "":
+                grid[key] = text
+            formula = cell.get("fmlaText")
+            if formula:
+                formulas[key] = str(formula)
+        return grid, formulas
 
     @staticmethod
     def _cell_origin(cell: Mapping[str, Any]) -> tuple[int, int]:

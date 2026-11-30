@@ -78,7 +78,7 @@ from app.wps.sync import (REBUILD_CONFIRM_WORD, REBUILD_MIN_NOTE, AtomicWriteErr
                         FileLock, KdocsCli, LockTimeout, SyncJournal, SyncLedger,
                         WpsCloudError, apply_plan, operation_lock_path_for,
                         salvage_ledger,
-                        build_plan, build_rebuild, effective_tables,
+                        build_plan, build_rebuild, cli_call_count, effective_tables,
                         format_plan, format_rebuild, journal_path_for,
                         ledger_loss_evidence, read_local_orders, summarize_plan,
                         target_date_for, verify_rebuild, write_rebuild,
@@ -3263,6 +3263,7 @@ class Bridge:
                         status="blocked", summary={"code": "local_state_blocked"},
                         proven_no_write=True)
                 bundle["ledger"] = ledger
+            plan_started = time.perf_counter()
             plans = build_plan(
                 cli, local_orders=local, tables=bundle["tables"],
                 target=bundle["target"], ledger=ledger,
@@ -3271,6 +3272,11 @@ class Bridge:
                 address_order=cfg.wps_address_order,
                 sort_enabled=cfg.wps_sort_enabled,
                 log=self.log)
+            bundle["cli"] = cli
+            bundle["plan_elapsed"] = round(time.perf_counter() - plan_started, 1)
+            self.log(f"[云同步] 云端读取/建计划完成：{len(plans)} 张表"
+                     f"、云端调用 {cli_call_count(cli)} 次"
+                     f"、耗时 {bundle['plan_elapsed']:.1f} 秒")
             self._wps_annotate_missing_anchors(plans, bundle)
             if sha256_file(cfg.excel_path) != bundle["local_sha256"]:
                 return None, self._wps_reject(
@@ -4093,8 +4099,11 @@ class Bridge:
                  f"{'测试模式（只写测试文件）' if cfg.wps_test_mode else '正式模式'}"
                  + ("；按地址顺序重排整表" if cfg.wps_sort_enabled else "；已关闭排序"))
         summary = summarize_plan(plans)
+        apply_started = time.perf_counter()
         try:
-            cli = self._wps_cli()
+            # 复用建计划时那个 cli 实例：既省一次进程启动，也让本次上传的
+            # “云端调用总次数”能在一个计数器上累加（耗时日志用，2026-11-30）。
+            cli = bundle.get("cli") or self._wps_cli()
             # W1：必须复用 bundle 里那份“计划时刻”的账本快照，不能在这里再新建
             # 一个 SyncLedger()——那会让 apply_plan 的 stale 比较退化成
             # “同一时刻的两份相同快照”，旧计划就能跨进程重复写入。
@@ -4106,6 +4115,10 @@ class Bridge:
                 cli, plans, ledger=ledger,
                 marker_enabled=bool(cfg.wps_marker_enabled) and not bool(cfg.wps_test_mode),
                 log=self.log)
+            self.log(
+                f"[云同步] 上传完成：云端调用 {cli_call_count(cli)} 次"
+                f"（建计划 {bundle.get('plan_elapsed', 0)} 秒）"
+                f"、整轮耗时 {time.perf_counter() - apply_started + float(bundle.get('plan_elapsed') or 0):.1f} 秒")
         except WpsCloudError as exc:
             error_name = type(exc).__name__
             self.log(f"[云同步] 失败：{exc}", "ERROR")

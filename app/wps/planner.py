@@ -326,6 +326,7 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
         plan.warnings.append("云端文件不可读或不是在线表格")
         return plan
     worksheet_id = int(infos[0].get("sheetId") or 1)
+    plan.worksheet_id = worksheet_id
     # 读取范围按**整张表**要读全：单次请求的 45000 格预算会静默截断宽表（只读到
     # 前 225 行之类的），拿截断快照建人员索引会把范围外的老客户当成新客户重复
     # 插行。读不全（used range 超上限）时整张表拒绝写入，绝不按残缺快照写。
@@ -438,43 +439,9 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
     if plan.columns.get("remark"):
         plan.marker_col = find_marker_column(header, plan.columns["remark"])
 
-    # 学格式：这类排单表的底色**不统一**（实测东湖中餐 73 行白底、24 行绿底），
-    # 不能简单取第一行或最后一行 —— 否则整批新行会被涂成某个偶然行的颜色。
-    #
-    # 做法：**一次**批量读"姓名列"（带格式），统计多数派底色；再取多数派里
-    # 最靠近表尾的一行当样板，把它的逐列底色缓存到 plan.format_fills。
-    # 只花 1~2 次接口调用（逐行读格式会消耗几十次，曾把当日额度打满）。
-    name_col = plan.columns.get("name") or 1
-    remark_col = plan.columns.get("remark") or name_col
-    try:
-        fmt_grid = read_grid_chunked(
-            cli, plan.file_id, worksheet_id,
-            FIRST_DATA_ROW - 1, row_to, name_col - 1, remark_col - 1,
-            with_format=True)
-    except WpsCloudError:
-        fmt_grid = {}
-    name_cells: dict[int, dict[str, str]] = {}
-    for (r, c), payload in (fmt_grid or {}).items():
-        if not isinstance(payload, dict):
-            continue
-        if c == name_col - 1 and str(payload.get("text", "")).strip():
-            name_cells[r + 1] = payload
-    candidates = sorted(name_cells)
-    plan.format_rows = list(reversed(candidates))
-    if candidates:
-        from collections import Counter
-        counts = Counter(str(name_cells[r].get("fill") or "") for r in candidates)
-        dominant = counts.most_common(1)[0][0] if counts else ""
-        preferred = [r for r in candidates
-                     if str(name_cells[r].get("fill") or "") == dominant]
-        if preferred:
-            plan.format_rows = list(reversed(preferred))
-        sample = plan.format_rows[0]
-        fills: dict[int, str] = {}
-        for (r, c), payload in (fmt_grid or {}).items():
-            if r + 1 == sample and isinstance(payload, dict) and payload.get("fill"):
-                fills[c + 1] = str(payload["fill"])
-        plan.format_fills = fills
+    # 学格式的成本要留到确定的时机再花：只有**本次要新增行**才有东西要涂格式，
+    # 没有新客户时这一趟“带格式读整表”纯属浪费一次云端往返（+宽表的格式负载），
+    # 见下方 ``if new_count:`` 处的说明（2026-11-30 提速）。
 
     total_col = plan.columns["total"]
     type_col = plan.columns.get("type") or 0
@@ -671,6 +638,45 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
     plan.unknown_addresses = unknown[:5]
 
     new_count = len(written)
+
+    # 学格式：只有本次**真的要新增行**时才读（没有新行就没人要涂色）。
+    # 这类排单表的底色不统一（实测东湖中餐 73 行白底、24 行绿底）：一次批量读
+    # "姓名列"（带格式）统计多数派底色，再取多数派里最靠近表尾的一行当样板，
+    # 把逐列底色缓存到 plan.format_fills。没有新行时跳过，省一次云端往返
+    # （宽表的格式负载比纯文本大得多；2026-11-30 上传提速）。
+    if new_count:
+        name_col = plan.columns.get("name") or 1
+        remark_col = plan.columns.get("remark") or name_col
+        try:
+            fmt_grid = read_grid_chunked(
+                cli, plan.file_id, worksheet_id,
+                FIRST_DATA_ROW - 1, row_to, name_col - 1, remark_col - 1,
+                with_format=True)
+        except WpsCloudError:
+            fmt_grid = {}
+        name_cells: dict[int, dict[str, str]] = {}
+        for (r, c), payload in (fmt_grid or {}).items():
+            if not isinstance(payload, dict):
+                continue
+            if c == name_col - 1 and str(payload.get("text", "")).strip():
+                name_cells[r + 1] = payload
+        candidates = sorted(name_cells)
+        plan.format_rows = list(reversed(candidates))
+        if candidates:
+            from collections import Counter
+            counts = Counter(str(name_cells[r].get("fill") or "") for r in candidates)
+            dominant = counts.most_common(1)[0][0] if counts else ""
+            preferred = [r for r in candidates
+                         if str(name_cells[r].get("fill") or "") == dominant]
+            if preferred:
+                plan.format_rows = list(reversed(preferred))
+            sample = plan.format_rows[0]
+            fills: dict[int, str] = {}
+            for (r, c), payload in (fmt_grid or {}).items():
+                if r + 1 == sample and isinstance(payload, dict) and payload.get("fill"):
+                    fills[c + 1] = str(payload["fill"])
+            plan.format_fills = fills
+
     # 有老数据时插到第 4 行之前（第 3 行是第一行数据，不动它）；
     # 空表直接写第 3 行起，不留空行。
     first_insert_row = (FIRST_DATA_ROW + 1) if data_rows else FIRST_DATA_ROW

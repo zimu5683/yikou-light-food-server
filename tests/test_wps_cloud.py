@@ -2157,3 +2157,147 @@ def test_hangdian_legacy_east_gate_is_the_same_address_group():
     ranks, tail = build_address_ranks(order, ["北门", "东1门", "西区", "未识别写法"])
     assert ranks[_address_key("东1门")] == ranks[_address_key("东门")] == 1
     assert ranks.get(_address_key("未识别写法"), tail) == tail
+
+
+# ----------------------------------------------------------------------
+# 上传提速（2026-11-30）：少读一趟、复用 worksheet id、值+公式合并读
+# ----------------------------------------------------------------------
+
+
+class _CountingReadCli(FakeCli):
+    """记录 read_grid 调用（区分是否带格式），用于验证“该省的那次读真的省了”。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read_calls: list[bool] = []
+
+    def read_grid(self, *args, with_format: bool = False, **kwargs):
+        self.read_calls.append(bool(with_format))
+        return super().read_grid(*args, with_format=with_format, **kwargs)
+
+
+def test_plan_skips_format_read_when_only_existing_customers():
+    """没有新客户就没有行要涂色：不再多读一趟“带格式整表”。"""
+    cli = _CountingReadCli(make_grid(BASE_HEADER, [
+        {0: "Ione", 1: "小", 2: "111", 3: "1", 7: "3"},
+    ]))
+    orders = [CloudOrder("东湖中餐", "Ione", "小", "111", "中餐", "经济", 1)]
+    plans = _plan(cli, orders, sort=False)
+    assert plans[0].changes and plans[0].changes[0].kind == "existing"
+    assert cli.read_calls.count(True) == 0          # 省掉的“带格式”读
+    assert plans[0].format_rows == [] and plans[0].format_fills == {}
+    assert plans[0].worksheet_id == 1               # 建计划时就回填，写入阶段复用
+
+
+def test_plan_reads_format_when_new_customers_present():
+    """有新客户时才读格式（新行要照抄底色/字体）。"""
+    cli = _CountingReadCli(make_grid(BASE_HEADER, [
+        {0: "Ione", 1: "小", 2: "111", 3: "1", 7: "3"},
+    ]))
+    orders = [CloudOrder("东湖中餐", "新人", "小", "222", "中餐", "经济", 6)]
+    plans = _plan(cli, orders, sort=False)
+    assert cli.read_calls.count(True) == 1
+    assert plans[0].format_rows
+
+
+def test_apply_plan_skips_sheets_info_when_plan_carries_worksheet_id():
+    """写入阶段复用计划里的 worksheet id，不再每张表多查一次工作表信息。"""
+    grid = make_grid(BASE_HEADER, [{0: "Ione", 1: "小", 2: "111", 3: "1", 7: "3"}])
+    orders = [CloudOrder("东湖中餐", "Ione", "小", "111", "中餐", "经济", 1)]
+    plan = _plan(FakeCli(grid), orders, sort=False)[0]
+    assert plan.worksheet_id == 1
+
+    class _NoInfoCli(FakeCli):
+        def sheets_info(self, file_id):
+            raise AssertionError("计划已带 worksheet_id，写入阶段不应再查 sheets_info")
+
+    result = apply_plan(_NoInfoCli(grid), [plan], ledger=None, marker_enabled=False)
+    assert result["status"] in ("ok", "noop")
+
+
+def test_precheck_reads_header_and_rows_in_one_request():
+    """写前复核：表头格 + 要改的行合并成一次读取（少一次云端往返）。"""
+    from app.wps.executor import _precheck_plan_before_write
+
+    grid = make_grid(BASE_HEADER, [{0: "Ione", 1: "小", 2: "111", 3: "1", 7: "3"}])
+    orders = [CloudOrder("东湖中餐", "Ione", "小", "111", "中餐", "经济", 2)]
+    plan = _plan(FakeCli(grid), orders, sort=False)[0]
+    calls: list[tuple] = []
+
+    class _Counting(FakeCli):
+        def read_grid(self, *args, with_format: bool = False, **kwargs):
+            calls.append(args)
+            return super().read_grid(*args, with_format=with_format, **kwargs)
+
+    cli = _Counting(grid)
+    assert _precheck_plan_before_write(cli, plan, 1) == []
+    assert len(calls) == 1
+
+
+def test_verify_uses_single_combined_read_for_values_and_formulas():
+    """回读校验：值和公式一次读回，不再为公式单独再读一遍。"""
+    grid = make_grid(BASE_HEADER, [{0: "Ione", 1: "小", 2: "111", 3: "1", 7: "3"}])
+    orders = [CloudOrder("东湖中餐", "新人", "小", "222", "中餐", "经济", 2)]
+    plan = _plan(FakeCli(grid), orders, sort=False)[0]
+
+    class _CombinedCli(FakeCli):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.combined = 0
+            self.formula_reads = 0
+
+        def read_grid_with_formulas(self, *args, **kwargs):
+            self.combined += 1
+            values = super().read_grid(*args, **kwargs)
+            formulas = FakeCli.read_formulas(self, *args, **kwargs)
+            return values, formulas
+
+        def read_formulas(self, *args, **kwargs):
+            self.formula_reads += 1
+            return super().read_formulas(*args, **kwargs)
+
+    cli = _CombinedCli(grid)
+    result = apply_plan(cli, [plan], ledger=None, marker_enabled=False)
+    assert result["status"] == "ok"
+    assert cli.combined == 1
+    assert cli.formula_reads == 0
+
+
+def test_cli_call_count_tolerates_fakes():
+    """日志用的调用计数必须容忍测试替身（有的替身 __getattr__ 会直接抛异常）。"""
+    from app.wps.common import cli_call_count
+
+    class _WithCounter:
+        call_count = 7
+
+    class _Raising:
+        def __getattr__(self, name):  # noqa: ARG002
+            raise AssertionError(name)
+
+    assert cli_call_count(_WithCounter()) == 7
+    assert cli_call_count(object()) == 0
+    assert cli_call_count(_Raising()) == 0
+
+
+def test_kdocs_cli_counts_cloud_calls(monkeypatch):
+    """真实 CLI 每发起一次请求计数 +1（日志里据此判断“慢”是调用次数还是平台）。"""
+    from app.wps import android_runtime
+    from app.wps import cli as wps_cli
+
+    class _Result:
+        stdout = '{"code": 0, "data": {"detail": {"rangeData": []}}}'
+        stderr = ""
+        exit_code = 0
+        timed_out = False
+        error_code = None
+
+    monkeypatch.setattr(android_runtime, "is_android", lambda: True)
+    monkeypatch.setattr(android_runtime, "run_cli", lambda *a, **k: _Result())
+    cli = wps_cli.KdocsCli.__new__(wps_cli.KdocsCli)
+    cli.path = "/fake/kdocs-cli"
+    cli.timeout = 5
+    cli.token = None
+    cli.call_count = 0
+    cli.read_grid("F", 1, 0, 0, 0, 0)
+    cli.read_grid("F", 1, 0, 0, 0, 0)
+    assert cli.call_count == 2

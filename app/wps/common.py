@@ -377,6 +377,14 @@ def find_target_column(header: Mapping[int, str],
     return None
 
 
+def cli_call_count(cli: Any) -> int:
+    """尽力读取 CLI 实例的云端调用计数；测试替身没有该属性/会抛异常时返回 0。"""
+    try:
+        return int(getattr(cli, "call_count", 0) or 0)
+    except Exception:  # noqa: BLE001 - 只是日志/统计用，绝不影响主流程
+        return 0
+
+
 def column_name(column: int) -> str:
     """把 1-based 列号转成 Excel 列名（1 → ``A``，27 → ``AA``）。"""
     result = ""
