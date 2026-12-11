@@ -81,7 +81,39 @@
 ### 发布
 
 - 版本号 `3.6.30 → 3.6.31`（`app/__init__.py` 与 `android/version.properties` 同步，
-  `versionCode 3063100`）。
+  `versionCode 3063100`）；提交 `c7deb66`（feat 地址记忆）、`2131c83`（perf 批量执行）、
+  `3a9d79c`（版本 + CHANGELOG），加两次上游依赖重新冻结后标签 `v3.6.31` 指向 `3c5eb95`；
+- `Tests`（main，run 48694871994）、`Android APK`（main，run 48694872124）、
+  `Android APK`（tag v3.6.31，run 48694878099）全部成功；Release 发布 job 同为 success；
+- Release `v3.6.31` 非草稿、非预发布（创建 2026-12-11T02:01:40Z / 发布 02:12:35Z），产物
+  `yikou-light-food-3.6.31-arm64.apk`（19,985,377 字节）与对应 `.apk.sha256`（124 字节）
+  均已上传。
+
+### 发布过程中重新冻结的上游依赖（代码无关，属已知 CI 漂移）
+
+1. **Termux proot**：构建 48692546978 在「Fetch kdocs-cli and Android runtime」404 ——
+   Termux 把 `proot_5.1.107.102` 从 pool 移除。按官方 `dists/stable/main/binary-aarch64/Packages`
+   升到 **5.1.107.105**，sha256 与官方索引、本机独立下载 deb 后计算的值逐字一致
+   （`da329490…`）；成员路径不变。提交 `cd627a0`；
+2. **curl.se CA bundle**：构建 48693756326 卡在 CA 校验 —— 上游更新到 Mozilla 2026-12-03 版
+   （113 张证书 / 189475 字节），按本机独立下载后的 sha256 重新冻结（`e356a521…`）。提交 `3c5eb95`；
+3. 之后一次构建在 `sudo apt-get update` 撞上 GitHub 镜像里 `packages.microsoft.com` 源 403
+   （退出码 100），重跑即恢复，未改代码。
+
+### 发布产物实下载复核
+
+- 从 Release 实下载 `yikou-light-food-3.6.31-arm64.apk`：**19,985,377 字节**；`sha256` 为
+  `4731d14960925ebe38eb3298676b762bfa353e1fc21346a896d180e9aa5f1e11`，与附件
+  `.apk.sha256` 逐字一致；
+- 包内 **114 个条目**：`classes.dex`、**14 个 arm64 原生库**（含 `libproot.so` /
+  `libproot_loader.so` / `libtalloc.so` / `libandroid-shmem.so` / `libkdocs_cli.so` /
+  `libxdgopen_shim.so`）、`assets/chaquopy/app.imy`（773,838 字节）与
+  `assets/chaquopy/cacert.pem`（287,634 字节，随新 CA bundle 变化）；
+- `AndroidManifest.xml`（二进制 XML 解包）：`versionName=3.6.31`、`versionCode=3063100`、
+  `package=com.yikou.lightfood`，与 `version.properties` 一致；
+- 签名：`apksigner verify --print-certs` 显示 `CN=Yikou Light Food`，证书 SHA-256
+  `e8e2b06daba6a6796cab8b610a18d179d9221225a7a38831a4802739ea72b9c5` 与 `v3.6.30` 完全一致，
+  覆盖安装升级无签名冲突。
 
 ## 3.6.30
 
