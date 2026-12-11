@@ -32,6 +32,7 @@ from app.order.formatting import (
 )
 
 from app.integrations.api_client import AdminApiClient
+from app.order.address_memory import load_memory, match_record, remember
 from app.order.common import _emit
 from app.order.aliases import aliases_path, load_aliases, write_pending
 from app.order.delivery import DEFAULT_ALIASES
@@ -84,6 +85,23 @@ from app.order.delivery import DEFAULT_ALIASES
 
 
 
+def _apply_address_choice(order: OrderInfo, point: str, base: str, *, reason: str) -> None:
+    """把手动填写（或地址记忆）的点位落到订单上：与写表要用的字段一次改齐。
+
+    待确认订单原本 ``address`` 是原始地址；这里改成最终点位并把校区子表、置信度
+    与候选点位一起写成 high，后续写表/排序就按确定点处理。
+    """
+    order.address = point
+    order.address_base_sheet = base
+    dp = order.metadata.setdefault("delivery_point", {})
+    dp.update({
+        "point": point,
+        "confidence": "high",
+        "reason": reason,
+        "candidates": {point: 1},
+    })
+
+
 def run_job(config: Any, order_count: int | None, stop_event: Any, progress_callback: Callable[[str], Any] | None = None, password: str | None = None,
             order_decision_callback: Callable[[str, str], str] | None = None,
             save_decision_callback: Callable[[str], str] | None = None,
@@ -130,12 +148,16 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
     failed_codes: list[str] = []
     unwritten_codes: list[str] = []
     abort_reason = ""
+    # 本轮命中地址记忆、自动填写了地址的订单数（结尾统一汇总）。
+    memory_hits = 0
 
     def process_orders(api_get: Callable[[str], dict[str, Any]]) -> None:
         nonlocal processed, found, refunded_numbers, applied_numbers, pending_orders, abort_reason
+        nonlocal memory_hits
         planned_numbers.clear()
         failed_codes.clear()
         unwritten_codes.clear()
+        memory_hits = 0
         if stop_event.is_set():
             abort_reason = "stopped"
             _emit(progress_callback,
@@ -284,6 +306,32 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
             else:
                 certain_orders.append(order)
 
+        # 地址记忆：同一人 + 相同存柜方式 + 相同原始地址第二次出现时，直接套用
+        # 上次手动填写的结果，不再弹「地址待确认」。记忆值算不出校区说明这条
+        # 记忆已经失效（如规则调整或数据被改过），按未命中处理，仍走人工填写。
+        if pending_orders:
+            memory_records = load_memory()
+            memory_misses: list[OrderInfo] = []
+            for order in pending_orders:
+                record = match_record(memory_records, order)
+                if record is None:
+                    memory_misses.append(order)
+                    continue
+                base = _manual_address_base_sheet(order, record.point)
+                if not base:
+                    memory_misses.append(order)
+                    _emit(progress_callback,
+                          f"{order.order_no} 地址记忆「{record.point}」算不出校区，"
+                          "记忆无效，请重新填写")
+                    continue
+                raw = (order.delivery_address or order.address or "").strip()
+                _apply_address_choice(order, record.point, base, reason="地址记忆命中")
+                certain_orders.append(order)
+                memory_hits += 1
+                _emit(progress_callback,
+                      f"{order.order_no} 命中地址记忆：{raw} → {record.point}")
+            pending_orders = memory_misses
+
         # 写表前先让用户在对话框中手动填写待确认地址；确认后视为 high，
         # 直接按最终地址写入对应校区表，后续地址排序会自动归位。
         if pending_orders and pending_address_callback is not None and not stop_event.is_set():
@@ -311,17 +359,15 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
                     _emit(progress_callback,
                           f"{order.order_no} 手动填写「{value}」无法判断校区，仍保留在待确认地址")
                     continue
-                order.address = value
-                order.address_base_sheet = base
-                dp = order.metadata.setdefault("delivery_point", {})
-                dp.update({
-                    "point": value,
-                    "confidence": "high",
-                    "reason": "用户手动填写",
-                    "candidates": {value: 1},
-                })
+                _apply_address_choice(order, value, base, reason="用户手动填写")
                 certain_orders.append(order)
                 resolved_count += 1
+                # 手动填写成功即写入地址记忆，下次同样的写法不再弹窗。
+                try:
+                    remember(order=order, point=value, campus=base)
+                except (OSError, ValueError) as exc:
+                    _emit(progress_callback,
+                          f"{order.order_no} 地址记忆保存失败（不影响写表）：{exc}")
             pending_orders = unresolved
             if resolved_count:
                 _emit(progress_callback, f"已按手动填写修正 {resolved_count} 个订单的地址")
@@ -463,6 +509,9 @@ def run_job(config: Any, order_count: int | None, stop_event: Any, progress_call
     pending_numbers = [order.order_no for order in pending_orders]
     if pending_numbers:
         _emit(progress_callback, "待确认地址（已用原始地址写到表尾）：" + "、".join(pending_numbers))
+    if memory_hits:
+        _emit(progress_callback,
+              f"地址记忆命中 {memory_hits} 单（自动填写；可在「订单处理更多工具 → 地址记忆」删除）")
     if failed_codes or unwritten_codes:
         labels = "、".join(failed_codes + [code for code in unwritten_codes if code not in failed_codes])
         _emit(progress_callback, f"未完成订单：{labels}；请核对后处理，勿手工追加旧表")

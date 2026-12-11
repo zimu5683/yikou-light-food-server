@@ -583,6 +583,8 @@ def test_run_job_skips_refunded_orders_and_reports_summary(tmp_path, monkeypatch
 
     excel = tmp_path / "排单.xlsx"
     write_order_template(excel)
+    # 地址记忆写到临时目录，既不读也不写本机真实记忆文件。
+    monkeypatch.setenv("YIKOU_DATA_DIR", str(tmp_path / "userdata"))
 
     class FakeConfig:
         excel_path = str(excel)
@@ -665,6 +667,8 @@ def test_run_job_writes_pending_addresses_after_certain_orders(tmp_path, monkeyp
     excel = tmp_path / "排单.xlsx"
     report = tmp_path / "pending_addresses.json"
     write_order_template(excel)
+    # 地址记忆写到临时目录，既不读也不写本机真实记忆文件。
+    monkeypatch.setenv("YIKOU_DATA_DIR", str(tmp_path / "userdata"))
 
     class FakeConfig:
         excel_path = str(excel)
@@ -757,6 +761,8 @@ def test_run_job_clears_weekday_sheet_before_writing(tmp_path, monkeypatch):
     excel = tmp_path / "排单.xlsx"
     report = tmp_path / "pending_addresses.json"
     write_order_template(excel)
+    # 地址记忆写到临时目录，既不读也不写本机真实记忆文件。
+    monkeypatch.setenv("YIKOU_DATA_DIR", str(tmp_path / "userdata"))
 
     target_day = _weekday_sheet_name(today)
     other_day = next(day for day in automod.WEEKDAYS if day != target_day)
@@ -851,6 +857,8 @@ def test_run_job_manual_pending_address_override_and_sort(tmp_path, monkeypatch)
     excel = tmp_path / "排单.xlsx"
     report = tmp_path / "pending_addresses.json"
     write_order_template(excel)
+    # 地址记忆写到临时目录，既不读也不写本机真实记忆文件。
+    monkeypatch.setenv("YIKOU_DATA_DIR", str(tmp_path / "userdata"))
 
     class FakeConfig:
         excel_path = str(excel)
@@ -1222,3 +1230,254 @@ def test_get_weekday_fill_value_uses_exactly_one_marker():
     marks = get_weekday_fill_value(dt.datetime(2026, 9, 20, 23, 59))  # 周日深夜
     assert marks["周一"] == 1
     assert [v for k, v in marks.items() if k != "周一"] == [""] * 6
+
+
+# ----------------------------------------------------------------------
+# 地址记忆（2026-12）：同一人 + 相同存柜方式 + 相同原始地址第二次不再弹窗
+# ----------------------------------------------------------------------
+def _memory_config(excel, date_text):
+    """run_job 用的最小配置对象（只需要订单日期与排单表路径）。"""
+
+    class FakeConfig:
+        excel_path = str(excel)
+        target_url = "https://example.com"
+        phone_number = "13900000000"
+        order_date = date_text
+
+    return FakeConfig()
+
+
+def _memory_api_get(orders, date_text):
+    """orders: {订单号: (姓名, 手机号, 地址)}；返回列表+详情接口的假实现。"""
+
+    def api_get(path: str) -> dict:
+        if "/channel/order?" in path and "pageNo=1" in path:
+            return {"data": {"list": [
+                {"id": oid, "pickNo": f"W{oid}", "storeId": "1",
+                 "created_at": f"{date_text} 10:00:00", "state": 6}
+                for oid in orders
+            ], "total": len(orders)}}
+        for oid, (name, phone, address) in orders.items():
+            if f"/channel/order/{oid}" in path:
+                return {"data": {
+                    "id": oid,
+                    "address": {"contact": name, "mobile": phone, "address": address},
+                    "goods": [{"name": "单点经济餐（午餐）", "num": 1}],
+                }}
+        return {"data": {}}
+
+    return api_get
+
+
+def _install_run_job_fakes(monkeypatch, tmp_path, api_get):
+    """把 run_job 的外部依赖换成纯本地假实现：接口客户端、别名表、报告与数据目录。"""
+    from app.order import runner as automod
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def login(self):
+            pass
+
+        def get_json(self, path):
+            return api_get(path)
+
+    monkeypatch.setattr(automod, "AdminApiClient", FakeClient)
+    monkeypatch.setattr(automod, "load_aliases", lambda: {})
+    monkeypatch.setattr(automod, "aliases_path", lambda: tmp_path / "address_aliases.json")
+    monkeypatch.setattr(
+        automod, "write_pending",
+        lambda items, target_date: tmp_path / "pending_addresses.json",
+    )
+    # 地址记忆写到临时目录，测试既不读也不写本机真实记忆文件。
+    monkeypatch.setenv("YIKOU_DATA_DIR", str(tmp_path / "userdata"))
+
+
+def _seed_memory(name, phone, raw_address, point, campus=""):
+    """按订单解析结果的形状直接写一条记忆（模拟上一次手动填写已成功）。"""
+    from app.order.address_memory import remember
+
+    order = OrderInfo(order_no="W0", name=name, phone=phone,
+                      delivery_address=raw_address, metadata={"product_note": ""})
+    remember(order=order, point=point, campus=campus)
+
+
+def test_run_job_all_memory_hits_skip_pending_dialog(tmp_path, monkeypatch):
+    """全部地址都能按记忆自动填写：一次都不弹窗，直接按记忆点位写表。"""
+    import threading
+
+    from openpyxl import load_workbook
+
+    from app.order.runner import run_job
+    from app.order.templates import write_order_template
+
+    date_text = dt.date.today().isoformat()
+    excel = tmp_path / "排单.xlsx"
+    write_order_template(excel)
+    raw = "浙江农林大学东湖校区 5号教学楼-南门"
+    orders = {"2": ("顾客2", "13800000000", raw)}
+    _install_run_job_fakes(monkeypatch, tmp_path, _memory_api_get(orders, date_text))
+    _seed_memory("顾客2", "13800000000", raw, "A5", "东湖")
+
+    dialog_calls: list[list[dict]] = []
+
+    def callback(items):
+        dialog_calls.append(items)
+        return {}
+
+    logs: list[str] = []
+    result = run_job(_memory_config(excel, date_text), None, threading.Event(),
+                     logs.append, password="pw", pending_address_callback=callback)
+
+    assert dialog_calls == []          # 全部命中：弹窗回调一次都不触发
+    assert result["processed"] == 1
+    assert result["found"] == 1
+    assert result["address_pending"] == 0
+    full_log = "\n".join(logs)
+    assert f"W2 命中地址记忆：{raw} → A5" in full_log
+    assert "地址记忆命中 1 单（自动填写；可在「订单处理更多工具 → 地址记忆」删除）" in full_log
+
+    wb = load_workbook(excel)
+    campus = wb["东湖中餐"]
+    assert [campus["A3"].value, campus["C3"].value] == ["W2", "A5"]
+    wb.close()
+
+
+def test_run_job_partial_memory_hit_only_asks_remaining(tmp_path, monkeypatch):
+    """只有真正没记忆的订单才交给弹窗回调；命中的那单直接按记忆写表。"""
+    import threading
+
+    from openpyxl import load_workbook
+
+    from app.order.runner import run_job
+    from app.order.templates import write_order_template
+
+    date_text = dt.date.today().isoformat()
+    excel = tmp_path / "排单.xlsx"
+    write_order_template(excel)
+    hit_raw = "浙江农林大学东湖校区 5号教学楼-南门"
+    miss_raw = "浙江农林大学东湖校区 B2号楼 b1-2外卖柜"
+    orders = {
+        "2": ("顾客2", "13800000000", hit_raw),
+        "1": ("顾客1", "13800000001", miss_raw),
+    }
+    _install_run_job_fakes(monkeypatch, tmp_path, _memory_api_get(orders, date_text))
+    _seed_memory("顾客2", "13800000000", hit_raw, "A5", "东湖")
+
+    seen_items: list[list[dict]] = []
+
+    def callback(items):
+        seen_items.append(items)
+        return {}
+
+    logs: list[str] = []
+    result = run_job(_memory_config(excel, date_text), None, threading.Event(),
+                     logs.append, password="pw", pending_address_callback=callback)
+
+    assert result["processed"] == 2
+    assert result["found"] == 2
+    assert result["address_pending"] == 1
+    assert result["address_pending_orders"] == ["W1"]
+    # 弹窗只收到没记忆的 W1，命中记忆的 W2 不出现。
+    assert [item["order_numbers"] for item in seen_items[0]] == [["W1"]]
+    full_log = "\n".join(logs)
+    assert f"W2 命中地址记忆：{hit_raw} → A5" in full_log
+    assert "W1 命中地址记忆" not in full_log
+
+    wb = load_workbook(excel)
+    campus = wb["东湖中餐"]
+    rows = [(campus.cell(row, 1).value, campus.cell(row, 3).value)
+            for row in range(3, campus.max_row + 1) if campus.cell(row, 1).value]
+    assert rows == [("W2", "A5"), ("W1", miss_raw)]
+    wb.close()
+
+
+def test_run_job_manual_fill_is_remembered_for_next_run(tmp_path, monkeypatch):
+    """弹窗里手动填写成功后写入记忆；同样的单跑第二次不再弹窗。"""
+    import threading
+
+    from app.order.address_memory import records_for_api
+    from app.order.runner import run_job
+    from app.order.templates import write_order_template
+
+    date_text = dt.date.today().isoformat()
+    excel = tmp_path / "排单.xlsx"
+    write_order_template(excel)
+    raw = "浙江农林大学东湖校区 5号教学楼-南门"
+    orders = {"1": ("顾客1", "13800000000", raw)}
+    _install_run_job_fakes(monkeypatch, tmp_path, _memory_api_get(orders, date_text))
+
+    first_seen: list[dict] = []
+
+    def first_callback(items):
+        first_seen.extend(items)
+        return {raw: "A5"}
+
+    first_logs: list[str] = []
+    first = run_job(_memory_config(excel, date_text), None, threading.Event(),
+                    first_logs.append, password="pw",
+                    pending_address_callback=first_callback)
+    assert [item["order_numbers"] for item in first_seen] == [["W1"]]
+    assert first["address_pending"] == 0
+    assert first["found"] == 1
+    # 手填成功立即入记忆：校区用写表时的 base，点位就是填写的最终地址。
+    records = records_for_api()
+    assert len(records) == 1
+    assert (records[0]["person"], records[0]["person_label"]) == ("13800000000", "138****0000")
+    assert (records[0]["point"], records[0]["campus"], records[0]["hits"]) == ("A5", "东湖", 1)
+
+    # 第二次处理同样的订单：直接命中记忆，不再弹窗。
+    second_calls: list[list[dict]] = []
+
+    def second_callback(items):
+        second_calls.append(items)
+        return {}
+
+    second_logs: list[str] = []
+    second = run_job(_memory_config(excel, date_text), None, threading.Event(),
+                     second_logs.append, password="pw",
+                     pending_address_callback=second_callback)
+    assert second_calls == []
+    assert second["address_pending"] == 0
+    assert second["found"] == 1
+    assert any(f"W1 命中地址记忆：{raw} → A5" in line for line in second_logs)
+
+
+def test_run_job_invalid_memory_value_falls_back_to_dialog(tmp_path, monkeypatch):
+    """记忆里的点位判不出校区时视为无效记忆，仍把订单交回弹窗人工填写。"""
+    import threading
+
+    from openpyxl import load_workbook
+
+    from app.order.runner import run_job
+    from app.order.templates import write_order_template
+
+    date_text = dt.date.today().isoformat()
+    excel = tmp_path / "排单.xlsx"
+    write_order_template(excel)
+    raw = "完全陌生地址"
+    orders = {"1": ("顾客1", "13700000000", raw)}
+    _install_run_job_fakes(monkeypatch, tmp_path, _memory_api_get(orders, date_text))
+    # 陌生人订单没有校区信息，记忆里只存了点位、算不出子表 → 无效记忆。
+    _seed_memory("顾客1", "13700000000", raw, "学三", "")
+
+    seen_items: list[list[dict]] = []
+
+    def callback(items):
+        seen_items.append(items)
+        return {}
+
+    logs: list[str] = []
+    result = run_job(_memory_config(excel, date_text), None, threading.Event(),
+                     logs.append, password="pw", pending_address_callback=callback)
+
+    assert result["address_pending"] == 1
+    assert result["address_pending_orders"] == ["W1"]
+    assert [item["order_numbers"] for item in seen_items[0]] == [["W1"]]
+    assert any("记忆无效，请重新填写" in line for line in logs)
+
+    wb = load_workbook(excel)
+    review = wb["待确认地址"]
+    assert [review["A2"].value, review["C2"].value] == ["W1", raw]
+    wb.close()

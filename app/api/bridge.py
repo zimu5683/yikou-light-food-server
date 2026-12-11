@@ -44,6 +44,7 @@ from pathlib import Path as _Path
 from typing import Any, Mapping
 
 from app import __version__
+from app.order.address_memory import clear_records, delete_record, records_for_api
 from app.order.runner import parse_target_date, run_job
 from app.core.config import AppConfig, clamp_split_ratio, default_wps_address_order
 from app.integrations.sss_url import SssUrlConfigError, canonical_sss_origin
@@ -85,6 +86,7 @@ from app.wps.sync import (REBUILD_CONFIRM_WORD, REBUILD_MIN_NOTE, AtomicWriteErr
                         recovery_status as _wps_recovery_status_contract,
                         resolve_pending_operation as _wps_resolve_pending_operation)
 from app.wps import android_runtime
+from app.wps.common import cli_process_count
 from app.wps.executor import refresh_plan_ledger_entries
 from app.wps.reupload import (
     build_check_payload as _reupload_build_payload,
@@ -964,6 +966,99 @@ class Bridge:
             "ok": True, "status": "ok", "code": "",
             "name": raw, "size": int(size), "truncated": bool(truncated),
             "content": text, "next_action": "",
+        }
+
+    # ------------------------------------------------------------------
+    # 地址记忆：查看 / 删除 / 清空
+    #
+    # 背景：同一人 + 相同存柜方式 + 相同原始地址第二次出现时，订单流程不再弹
+    # 「地址待确认」，直接按上次填写的点位写表。记忆命中会自动写表；删掉记录
+    # 即恢复弹窗。记忆本身由 app.order.address_memory 落盘（JSON 文件），本层
+    # 只做契约转换、互斥保护与日志，不直接读写文件。
+    #
+    # 三个入口的定位：
+    # * address_memory_list  —— 纯只读，任务运行中也可查看；
+    # * address_memory_delete —— 单条删除，受统一操作互斥保护；
+    # * address_memory_clear  —— 清空全部，受统一操作互斥保护。
+    # ------------------------------------------------------------------
+    def address_memory_list(self) -> dict[str, Any]:
+        """只读列出全部地址记忆（任何状态下都可用，不参与操作互斥）。
+
+        记忆命中会自动写表：同一人 + 相同存柜方式 + 相同原始地址再次下单时，
+        订单流程直接按记忆填写点位、不再弹「地址待确认」。记录按更新时间从新到旧。
+        读取失败（例如磁盘不可读）只返回 ``ok=False`` 与中文原因，不向上抛异常。
+        """
+        try:
+            records = records_for_api()
+        except Exception as exc:  # noqa: BLE001 - 只读接口不能把桥接层打挂
+            logger.exception("address_memory_list failed")
+            return {"ok": False, "records": [],
+                    "message": f"读取地址记忆失败：{exc}"}
+        return {"ok": True, "records": list(records)}
+
+    def address_memory_delete(self, person: str = "", mode: str = "",
+                              raw_address: str = "") -> dict[str, Any]:
+        """删除一条地址记忆；键为 ``person`` + ``mode`` + ``raw_address``。
+
+        记忆命中会自动写表，删掉即恢复弹窗：该人下次下单会重新弹「地址待确认」。
+        运行中的任务必须拒绝（返回统一互斥载荷），避免写表期间记忆被改掉。
+        参数缺失时返回 ``ok=False`` 而不是抛异常（HTTP 层少传参数也不 500）。
+        """
+        conflict = self._reject_if_operation_active("修改地址记忆")
+        if conflict is not None:
+            return conflict
+        who = str(person or "").strip()
+        how = str(mode or "").strip()
+        raw = str(raw_address or "").strip()
+        if not who or not raw:
+            return {
+                "ok": False, "deleted": False, "reason": "invalid_arguments",
+                "message": "缺少要删除的记忆：person 与 raw_address 必填",
+                "next_action": "刷新地址记忆列表后重试",
+            }
+        try:
+            deleted = bool(delete_record(who, how, raw))
+        except Exception as exc:  # noqa: BLE001 - 写文件失败也必须是 JSON 结果
+            logger.exception("address_memory_delete failed")
+            return {
+                "ok": False, "deleted": False, "reason": "delete_failed",
+                "message": f"删除地址记忆失败：{exc}",
+                "next_action": "稍后重试；若反复失败请重启应用后再试",
+            }
+        if deleted:
+            # 只记条数、不写原始地址：日志会被复制进反馈里，避免带出个人信息。
+            self.log("已删除 1 条地址记忆（下次下单会重新确认地址）")
+        return {
+            "ok": True, "deleted": deleted, "person": who, "mode": how,
+            "raw_address": raw,
+            "message": ("已删除这条地址记忆，下次下单会重新确认地址"
+                        if deleted else "没有找到对应的地址记忆（可能已被删除）"),
+        }
+
+    def address_memory_clear(self) -> dict[str, Any]:
+        """清空全部地址记忆，返回清掉的条数；运行中任务同样拒绝。
+
+        清空即恢复弹窗：所有地址下次都需要重新确认。返回 ``cleared`` 供界面
+        显示具体条数；文件已空时 ``cleared=0`` 也算成功（幂等）。
+        """
+        conflict = self._reject_if_operation_active("修改地址记忆")
+        if conflict is not None:
+            return conflict
+        try:
+            cleared = int(clear_records())
+        except Exception as exc:  # noqa: BLE001 - 写文件失败也必须是 JSON 结果
+            logger.exception("address_memory_clear failed")
+            return {
+                "ok": False, "cleared": 0, "reason": "clear_failed",
+                "message": f"清空地址记忆失败：{exc}",
+                "next_action": "稍后重试；若反复失败请重启应用后再试",
+            }
+        if cleared:
+            self.log(f"已清空地址记忆（{cleared} 条），下次下单会重新确认地址")
+        return {
+            "ok": True, "cleared": cleared,
+            "message": (f"已清空 {cleared} 条地址记忆" if cleared
+                        else "地址记忆已经是空的"),
         }
 
     def _launch(self, mode: str, config: AppConfig, count: int | None, password: str) -> bool:
@@ -3274,8 +3369,13 @@ class Bridge:
                 log=self.log)
             bundle["cli"] = cli
             bundle["plan_elapsed"] = round(time.perf_counter() - plan_started, 1)
+            # 批量执行后「云端调用次数」远大于「proot 进程启动次数」：两个数一起报，
+            # 用户才能判断慢在平台还是慢在起进程。替身没有 process_count 时只报调用。
+            calls = cli_call_count(cli)
+            procs = cli_process_count(cli)
+            process_note = f"（进程 {procs} 次）" if procs else ""
             self.log(f"[云同步] 云端读取/建计划完成：{len(plans)} 张表"
-                     f"、云端调用 {cli_call_count(cli)} 次"
+                     f"、云端调用 {calls} 次{process_note}"
                      f"、耗时 {bundle['plan_elapsed']:.1f} 秒")
             self._wps_annotate_missing_anchors(plans, bundle)
             if sha256_file(cfg.excel_path) != bundle["local_sha256"]:
@@ -4115,9 +4215,13 @@ class Bridge:
                 cli, plans, ledger=ledger,
                 marker_enabled=bool(cfg.wps_marker_enabled) and not bool(cfg.wps_test_mode),
                 log=self.log)
+            # 同建计划：调用次数 + 进程启动次数一起报；替身没有 process_count 时保持旧文案。
+            calls = cli_call_count(cli)
+            procs = cli_process_count(cli)
+            process_note = f"进程 {procs} 次，" if procs else ""
             self.log(
-                f"[云同步] 上传完成：云端调用 {cli_call_count(cli)} 次"
-                f"（建计划 {bundle.get('plan_elapsed', 0)} 秒）"
+                f"[云同步] 上传完成：云端调用 {calls} 次"
+                f"（{process_note}建计划 {bundle.get('plan_elapsed', 0)} 秒）"
                 f"、整轮耗时 {time.perf_counter() - apply_started + float(bundle.get('plan_elapsed') or 0):.1f} 秒")
         except WpsCloudError as exc:
             error_name = type(exc).__name__

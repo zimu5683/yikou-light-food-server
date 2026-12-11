@@ -655,6 +655,69 @@ export interface SssDiagnosticsReadResult {
   next_action?: string
 }
 
+/**
+ * 一条地址记忆（`app.order.address_memory.AddressMemoryRecord` 的前端镜像）。
+ *
+ * 同一人 + 相同存柜方式 + 相同原始地址再次下单时，订单流程按它自动写表，
+ * 不再弹「地址待确认」；命中会自动写表，删掉即恢复弹窗。
+ */
+export interface AddressMemoryRecord {
+  /** 身份键：11 位手机号优先，否则 `name:张三`。 */
+  person: string
+  /** 展示用身份：手机号脱敏（138****0000）或无号时的姓名。 */
+  person_label: string
+  /** 存柜方式原始枚举：存柜 / 楼下 / 空（未分柜）。 */
+  mode: string
+  /** 存柜方式展示文案：存柜 / 寝室楼下 / —。 */
+  mode_label: string
+  /** 规范化后的原始收货地址。 */
+  raw_address: string
+  /** 最终填写的地址点位（如 学三 / D2 / 医 5号）。 */
+  point: string
+  /** 校区 base（东湖 / 衣锦 / 医学院 / 杭电），可空。 */
+  campus: string
+  /** 最近一次命中的时间（ISO 秒）。 */
+  updated_at: string
+  /** 命中次数。 */
+  hits: number
+}
+
+/** `address_memory_list()`：只读列出全部地址记忆（运行中也可读）。 */
+export interface AddressMemoryListResult {
+  ok: boolean
+  records: AddressMemoryRecord[]
+  /** 读取失败时的中文原因（成功时后端不返回）。 */
+  message?: string
+}
+
+/**
+ * `address_memory_delete(person, mode, rawAddress)`：删除一条记忆。
+ *
+ * 任务运行中会被互斥拒绝，返回统一的冲突载荷（`ok=false` + `reason=busy` +
+ * `code=operation_conflict` + `message`），此时没有 `deleted` 字段。
+ */
+export interface AddressMemoryDeleteResult {
+  ok: boolean
+  deleted?: boolean
+  person?: string
+  mode?: string
+  raw_address?: string
+  reason?: string
+  code?: string
+  message?: string
+  next_action?: string
+}
+
+/** `address_memory_clear()`：清空全部记忆，`cleared` = 清掉的条数。 */
+export interface AddressMemoryClearResult {
+  ok: boolean
+  cleared?: number
+  reason?: string
+  code?: string
+  message?: string
+  next_action?: string
+}
+
 export interface AppState {
   version: string
   status: StatusState
@@ -898,6 +961,12 @@ interface BackendApi {
   sss_diagnostics_files(): Promise<SssDiagnosticsListResult>
   /** 只读读取一份诊断日志文本；超限时只给尾部并以 truncated 标记。 */
   sss_diagnostics_read(name: string, maxBytes?: number): Promise<SssDiagnosticsReadResult>
+  /** 只读列出地址记忆（命中过、已自动写表的记录；运行中也可读）。 */
+  address_memory_list(): Promise<AddressMemoryListResult>
+  /** 删除一条地址记忆；删掉后该人下次下单会重新弹窗确认地址。 */
+  address_memory_delete(person: string, mode: string, rawAddress: string): Promise<AddressMemoryDeleteResult>
+  /** 清空全部地址记忆（恢复所有地址弹窗）；返回清掉的条数。 */
+  address_memory_clear(): Promise<AddressMemoryClearResult>
   stop_task(): Promise<{ ok: boolean }>
   worker_alive(): Promise<boolean>
   resolve_decision(id: string, choice: string): Promise<{ ok: boolean }>
@@ -1007,6 +1076,10 @@ const REQUEST_TIMEOUT_MS: Record<string, number> = {
   // 诊断日志都是本地读盘：列表很快；读取最多 1 MiB，30s 足够。
   sss_diagnostics_files: 15_000,
   sss_diagnostics_read: 30_000,
+  // 地址记忆也是本地 JSON 读写：正常是毫秒级，15s 只兜住极端慢的存储。
+  address_memory_list: 15_000,
+  address_memory_delete: 15_000,
+  address_memory_clear: 15_000,
   install_update: 60_000,
   check_updates: 60_000,
   // 配置/启动/状态是短请求。

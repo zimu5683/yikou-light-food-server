@@ -30,6 +30,7 @@ import { Switch } from '@/components/ui/switch'
 import { DateField, Field, GhostButton, Stepper, TextInput } from '@/components/fields'
 import { FileBrowserDialog } from '@/components/FileBrowserDialog'
 import { DiagnosticsDialog } from '@/components/DiagnosticsDialog'
+import { AddressMemoryDialog } from '@/components/AddressMemoryDialog'
 import {
   AdvancedSection,
   Callout,
@@ -1060,6 +1061,7 @@ function ToolsMenu({ mode }: { mode: TaskMode }) {
   const accountHint = isSss ? '闪时送账号' : '管理后台账号'
   const [clearOpen, setClearOpen] = useState(false)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const [addressMemoryOpen, setAddressMemoryOpen] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [clearError, setClearError] = useState('')
 
@@ -1087,11 +1089,16 @@ function ToolsMenu({ mode }: { mode: TaskMode }) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="rounded-md text-xs">
           <DropdownMenuItem onClick={() => { setClearError(''); setClearOpen(true) }}>{passwordLabel}</DropdownMenuItem>
+          {/* 地址记忆属于订单处理流程（闪时送不走地址确认弹窗），只在订单页签展示。 */}
+          {mode === 'order' && (
+            <DropdownMenuItem onClick={() => setAddressMemoryOpen(true)}>地址记忆</DropdownMenuItem>
+          )}
           {isSss && <DropdownMenuItem onClick={() => setDiagnosticsOpen(true)}>闪时送诊断日志</DropdownMenuItem>}
           <DropdownMenuItem onClick={() => checkUpdates(true)}>检查更新</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       <DiagnosticsDialog open={diagnosticsOpen} onOpenChange={setDiagnosticsOpen} />
+      <AddressMemoryDialog open={addressMemoryOpen} onOpenChange={setAddressMemoryOpen} />
       <Dialog open={clearOpen} onOpenChange={(next) => { if (!clearing) setClearOpen(next) }}>
         <DialogContent className="sm:max-w-sm rounded-lg">
           <DialogHeader>
