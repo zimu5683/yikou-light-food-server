@@ -43,7 +43,10 @@ CA_URL = "https://curl.se/ca/cacert.pem"
 # 这一步）。新值与「本机独立下载 curl.se/ca/cacert.pem 后计算的 sha256」逐字一致。
 # 2026-11-07：上游再次更新（118 张证书，200116 字节），发布 v3.6.26 的构建
 # 42276387052 卡在 CA 校验；按本机独立下载 curl.se/ca/cacert.pem 的值重新冻结。
-CA_SHA256 = "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285"
+# 2026-12-11：上游再次更新（Mozilla 2026-12-03 版，113 张证书，189475 字节），发布
+# v3.6.31 的构建 48693756326 卡在 CA 校验；按本机独立下载 curl.se/ca/cacert.pem
+# 后计算的 sha256 重新冻结（与构建日志里的「实际」值逐字一致）。
+CA_SHA256 = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
 
 # Termux 包在 apk 里的目标文件名。
 PROOT_OUT = "libproot.so"
