@@ -82,9 +82,13 @@ PACKAGES: tuple[TermuxPackage, ...] = (
         # 2026-11-07：.97 又被轮转掉（发布 v3.6.26 的构建 42274394267 再次 404）→ 按官方
         # dists/stable/main/binary-aarch64/Packages 升到 .102；SHA256 与官方索引、以及本机
         # 独立下载 deb 后计算的值逐字一致；成员名仍带 ``./`` 前缀，映射无需改。
-        version="5.1.107.102",
-        filename="proot_5.1.107.102_aarch64.deb",
-        sha256="10a394b585c2fc2b2c8502544f4e5f1be581dc8bfff79e8ba62f16207423e030",
+        # 2026-12-11：.102 也被轮转掉（发布 v3.6.31 的构建 48692546978 再次 404）→ 按官方
+        # dists/stable/main/binary-aarch64/Packages 升到 .105；SHA256 与官方索引、本机独立
+        # 下载 deb 后计算的值逐字一致（da329490…），成员路径仍是 bin/proot 与
+        # libexec/proot/loader（带 ``./`` 前缀），映射无需改。
+        version="5.1.107.105",
+        filename="proot_5.1.107.105_aarch64.deb",
+        sha256="da329490a50b9708d3be17357013cb3cd1c20b84c1849b51d437cb19ea2b1439",
         pool_group="p/proot",
         members={
             "data/data/com.termux/files/usr/bin/proot": PROOT_OUT,
