@@ -22,7 +22,9 @@ from app.wps.common import (
     _argb_to_int,
     _as_int,
     _address_key,
+    cli_batch_enabled,
     cli_call_count,
+    cli_process_count,
     column_name,
     parse_date_header,
     format_sort_key,
@@ -62,15 +64,19 @@ def _verify_inserted_block(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
     name_col = plan.columns.get("name") or 0
     if not name_col or not count:
         return "缺少姓名列信息，无法证明待删除行的身份"
+    probe_from = max(FIRST_DATA_ROW, first_row - 2)
+    probe_to = first_row + count  # 含区间下方一行
     try:
-        grid = cli.read_grid(plan.file_id, worksheet_id,
-                             first_row - 1, first_row - 1 + count - 1,
-                             name_col - 1, name_col - 1)
-        probe_from = max(FIRST_DATA_ROW, first_row - 2)
-        probe_to = first_row + count  # 含区间下方一行
-        around = cli.read_grid(plan.file_id, worksheet_id,
-                               probe_from - 1, probe_to - 1,
-                               name_col - 1, name_col - 1)
+        # 两处读取都是同一张表、同一时刻的只读核对：合并成一批（App 里少一次
+        # 进程启动），读到的内容与逐条读完全一致。
+        grid, around = _batch_read_grids(cli, [
+            {"file_id": plan.file_id, "worksheet_id": worksheet_id,
+             "row_from": first_row - 1, "row_to": first_row - 1 + count - 1,
+             "col_from": name_col - 1, "col_to": name_col - 1},
+            {"file_id": plan.file_id, "worksheet_id": worksheet_id,
+             "row_from": probe_from - 1, "row_to": probe_to - 1,
+             "col_from": name_col - 1, "col_to": name_col - 1},
+        ])
     except WpsCloudError as exc:
         return f"回滚前的只读核对失败：{exc}"
 
@@ -121,21 +127,15 @@ def _rollback_inserts(cli: KdocsCli, plan: SheetPlan, worksheet_id: int,
     emit(f"[云同步] {plan.sheet}：已回滚 {len(inserted)} 处插入，云端恢复原状")
     return True
 
-def read_person_rows(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
-                     last_row: int) -> dict[tuple[str, str], list[int]]:
-    """回读「姓名+电话」列，返回 ``{(姓名, 电话): [行号, ...]}``（1-based，按表内顺序）。
+def _person_rows_from_grid(grid: Mapping[tuple[int, int], Any],
+                           name_col: int, phone_col: int
+                           ) -> dict[tuple[str, str], list[int]]:
+    """从「姓名+电话」网格解析 ``{(姓名, 电话): [行号, ...]}``（1-based）。
 
     整表排序后人行号全变了，必须靠这个重新定位到每个人的新行号。
     **一个人可能有多行**（一天两单）：第 i 个元素就是他的第 i 个槽位 ——
     排序是稳定的，所以同一个人的多行相对顺序与排序前一致。
-    只读 3 列，一次调用。
     """
-    name_col = plan.columns.get("name") or 1
-    phone_col = plan.columns.get("phone") or max(name_col + 1, 3)
-    lo, hi = min(name_col, phone_col), max(name_col, phone_col)
-    row_from = FIRST_DATA_ROW if last_row >= FIRST_DATA_ROW else FIRST_DATA_ROW
-    grid = cli.read_grid(plan.file_id, worksheet_id,
-                         row_from - 1, max(last_row, row_from) - 1, lo - 1, hi - 1)
     index: dict[tuple[str, str], list[int]] = {}
     for (row, col), text in grid.items():
         if col != name_col - 1 or not str(text).strip():
@@ -147,6 +147,35 @@ def read_person_rows(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
     for rows in index.values():
         rows.sort()
     return index
+
+
+def _person_row_details_from_grid(grid: Mapping[tuple[int, int], Any],
+                                  name_col: int, phone_col: int, addr_col: int
+                                  ) -> dict[tuple[str, str], list[tuple[int, str]]]:
+    """从「姓名+电话+地址」网格解析 ``{key: [(行号, 地址原文), ...]}``（按行升序）。"""
+    result: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for (row, col), text in grid.items():
+        if col != name_col - 1 or not str(text).strip():
+            continue
+        phone = grid.get((row, phone_col - 1), "")
+        key = person_key(text, phone)
+        address = str(grid.get((row, addr_col - 1), "") or "") if addr_col else ""
+        result.setdefault(key, []).append((row + 1, address))
+    for rows in result.values():
+        rows.sort(key=lambda item: item[0])
+    return result
+
+
+def read_person_rows(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
+                     last_row: int) -> dict[tuple[str, str], list[int]]:
+    """回读「姓名+电话」列（只读 3 列，一次调用）。"""
+    name_col = plan.columns.get("name") or 1
+    phone_col = plan.columns.get("phone") or max(name_col + 1, 3)
+    lo, hi = min(name_col, phone_col), max(name_col, phone_col)
+    row_from = FIRST_DATA_ROW
+    grid = cli.read_grid(plan.file_id, worksheet_id,
+                         row_from - 1, max(last_row, row_from) - 1, lo - 1, hi - 1)
+    return _person_rows_from_grid(grid, name_col, phone_col)
 
 def _target_before(change: Change) -> str:
     """这一槽位在写入前的日期格原值（协作者占位 0 也原样保留）。"""
@@ -371,7 +400,7 @@ def _build_journal_record(plan: SheetPlan, worksheet_id: int, marker_enabled: bo
 
 def read_person_row_details(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
                             last_row: int) -> dict[tuple[str, str], list[tuple[int, str]]]:
-    """回读姓名/电话/地址，返回 ``{key: [(行号, 地址原文), ...]}``（按行升序）。
+    """回读姓名/电话/地址（带地址：排序辅助列身份标记不可用时用它区分槽位）。
 
     与 :func:`read_person_rows` 的区别是带地址：排序辅助列身份标记不可用时，
     用地址把新增槽位与旧槽位区分开（WPS-C8 的兜底路径）。
@@ -385,17 +414,63 @@ def read_person_row_details(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *
     row_to = max(last_row, row_from)
     grid = cli.read_grid(plan.file_id, worksheet_id,
                          row_from - 1, row_to - 1, lo - 1, hi - 1)
-    result: dict[tuple[str, str], list[tuple[int, str]]] = {}
-    for (row, col), text in grid.items():
-        if col != name_col - 1 or not str(text).strip():
-            continue
-        phone = grid.get((row, phone_col - 1), "")
-        key = person_key(text, phone)
-        address = str(grid.get((row, addr_col - 1), "") or "") if addr_col else ""
-        result.setdefault(key, []).append((row + 1, address))
-    for rows in result.values():
-        rows.sort(key=lambda item: item[0])
-    return result
+    return _person_row_details_from_grid(grid, name_col, phone_col, addr_col)
+
+
+def _read_identity_after_sort(cli: KdocsCli, plan: SheetPlan, worksheet_id: int,
+                              *, last_row: int
+                              ) -> tuple[dict[tuple[str, str], list[int]],
+                                         dict[tuple[str, str], list[tuple[int, str]]]]:
+    """排序后一次性回读「人员行 + 人员行明细」（批量模式下合成一条进程）。
+
+    两者的读取区域高度重叠（姓名/电话，明细多带一列地址），原本是两次独立往返。
+    App 里每次往返要新起一个 proot 进程，合并后每张表少一次固定开销；批量不可用
+    时退回原来的两次读取，结果完全一致。
+    """
+    name_col = plan.columns.get("name") or 1
+    phone_col = plan.columns.get("phone") or max(name_col + 1, 3)
+    addr_col = plan.columns.get("address") or 0
+    row_from = FIRST_DATA_ROW
+    row_to = max(last_row, row_from)
+    rows_lo, rows_hi = min(name_col, phone_col), max(name_col, phone_col)
+    detail_cols = [name_col, phone_col] + ([addr_col] if addr_col else [])
+    det_lo, det_hi = min(detail_cols), max(detail_cols)
+    many = getattr(cli, "read_grids_many", None)
+    specs = [
+        {"file_id": plan.file_id, "worksheet_id": worksheet_id,
+         "row_from": row_from - 1, "row_to": row_to - 1,
+         "col_from": rows_lo - 1, "col_to": rows_hi - 1},
+        {"file_id": plan.file_id, "worksheet_id": worksheet_id,
+         "row_from": row_from - 1, "row_to": row_to - 1,
+         "col_from": det_lo - 1, "col_to": det_hi - 1},
+    ]
+    if many is None or not cli_batch_enabled(cli):
+        rows = read_person_rows(cli, plan, worksheet_id, last_row=last_row)
+        details = read_person_row_details(cli, plan, worksheet_id, last_row=last_row)
+        return rows, details
+    rows_grid, detail_grid = many(specs)
+    return (_person_rows_from_grid(rows_grid, name_col, phone_col),
+            _person_row_details_from_grid(detail_grid, name_col, phone_col, addr_col))
+
+
+def _read_row_cells_format(cli: "KdocsCli", specs: Sequence[dict[str, Any]]
+                           ) -> list[dict[str, Any] | None]:
+    """批量读单元格格式；批量不可用时逐条读（结果同 :meth:`read_cell_format`）。"""
+    many = getattr(cli, "read_cell_formats_many", None)
+    if many is not None and cli_batch_enabled(cli):
+        try:
+            return list(many(specs))
+        except WpsCloudError:
+            # 读格式只是"照抄样式"，失败按"读不到"处理（照原逻辑跳过格式写入）。
+            return [None for _ in specs]
+    out: list[dict[str, Any] | None] = []
+    for spec in specs:
+        try:
+            out.append(cli.read_cell_format(spec["file_id"], int(spec["worksheet_id"]),
+                                            int(spec["row"]), int(spec["col"])))
+        except WpsCloudError:
+            out.append(None)
+    return out
 
 
 def _assign_change_rows(plan: SheetPlan,
@@ -570,12 +645,35 @@ def _safe_failed_after_classify(cli: KdocsCli, journal: SyncJournal, operation_i
             "cloud_checked": True, "evidence": "executor_cloud_readback"}
 
 
+def _batch_read_grids(cli: KdocsCli, specs: Sequence[dict[str, Any]]
+                      ) -> list[dict[tuple[int, int], Any]]:
+    """按顺序读若干矩形区域；支持批量时合并成一条进程，否则逐条读。
+
+    ``specs`` 每项：``{"file_id", "worksheet_id", "row_from", "row_to",
+    "col_from", "col_to"}``。批量失败时由 :meth:`KdocsCli.read_grids_many`
+    自己决定是否退回逐条（只有"一条都没执行"才会退回）。
+    """
+    if not specs:
+        return []
+    many = getattr(cli, "read_grids_many", None)
+    if many is not None and cli_batch_enabled(cli):
+        return list(many(specs))
+    return [cli.read_grid(spec["file_id"], int(spec["worksheet_id"]),
+                          int(spec["row_from"]), int(spec["row_to"]),
+                          int(spec["col_from"]), int(spec["col_to"]))
+            for spec in specs]
+
+
 def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
                                worksheet_id: int) -> list[str]:
     """云端写入前的最后一次只读复核：身份/旧值/目标格是否仍是计划里看到的那样。
 
     只读，不发任何写请求。发现变化就返回问题列表；调用方零云端写入并让用户重新预览。
     没有远端 CAS，这一步只能缩小窗口，不能替代平台原子比较交换。
+
+    **读取合并**（2026-12 上传提速）：表头格、待改行的旧值、append_only 目标行
+    这几处复核读的是同一张表的同一时刻，合并成一批读（App 里一批 = 一条 proot
+    进程），复核结论与逐条读完全一致；批量不可用时自动逐条读。
     """
     problems: list[str] = []
     existing = [c for c in plan.changes if c.kind == "existing" and c.needs_write
@@ -591,62 +689,12 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
         if row > 0:
             wanted_rows.append(row)
 
-    # 表头格与"这次要改的那几行"合并成**一次**矩形读取：以前是两次往返
-    # （表头 1 次 + 数据行 1 次）。App 里每次往返都要新起一个 proot 进程，
-    # 少一次就省一次固定开销。区域过大时退回原来的两次读，避免撞 5 万格上限。
     verify_cols = [plan.columns.get("name") or 1,
                    plan.columns.get("phone") or 3]
     if plan.columns.get("total"):
         verify_cols.append(plan.columns["total"])
     if plan.target_col:
         verify_cols.append(plan.target_col)
-    combined: dict[tuple[int, int], str] | None = None
-    if wanted_rows and plan.target_col:
-        lo_row = HEADER_ROW - 1                       # 0-based：表头行
-        hi_row = max(wanted_rows) - 1
-        width = max(verify_cols) - min(verify_cols) + 1
-        if (hi_row - lo_row + 1) * width <= 40000:
-            combined = cli.read_grid(plan.file_id, worksheet_id, lo_row, hi_row,
-                                     min(verify_cols) - 1, max(verify_cols) - 1)
-    if plan.target_date and plan.target_col:
-        wanted = (plan.target_date.month, plan.target_date.day)
-        header = combined if combined is not None else cli.read_grid(
-            plan.file_id, worksheet_id, HEADER_ROW - 1, HEADER_ROW - 1,
-            plan.target_col - 1, plan.target_col - 1)
-        text = str(header.get((HEADER_ROW - 1, plan.target_col - 1), "") or "")
-        if parse_date_header(text) != wanted:
-            problems.append(f"目标表头已变化：第 {plan.target_col} 列现在是「{text}」")
-    if existing:
-        if wanted_rows:
-            lo, hi = min(wanted_rows), max(wanted_rows)
-            grid = combined if combined is not None else cli.read_grid(
-                plan.file_id, worksheet_id, lo - 1, hi - 1,
-                min(verify_cols) - 1, max(verify_cols) - 1)
-            for change in existing:
-                row = int(change.cloud_row or 0)
-                if row <= 0:
-                    index = int(change.slot) - 1
-                    if 0 <= index < len(change.cloud_before_rows):
-                        row = int(change.cloud_before_rows[index])
-                if row <= 0:
-                    problems.append(f"{change.name}：计划缺少排序前云端行号，无法复核旧值")
-                    continue
-                name = str(grid.get((row - 1, (plan.columns.get("name") or 1) - 1), "")).strip()
-                phone = str(grid.get((row - 1, (plan.columns.get("phone") or 3) - 1), "")).strip()
-                if person_key(name, phone) != person_key(change.name, change.phone):
-                    problems.append(f"第 {row} 行的客户已变化（现在为「{name}/{phone}」）")
-                    continue
-                if plan.columns.get("total"):
-                    actual_total = _as_int(grid.get((row - 1, plan.columns["total"] - 1)))
-                    if actual_total != int(change.total_before):
-                        problems.append(
-                            f"{change.name}：总餐次已从 {change.total_before} 变为 {actual_total}")
-                actual_target = str(
-                    grid.get((row - 1, plan.target_col - 1), "") or "").strip()
-                if actual_target != _target_before(change):
-                    problems.append(
-                        f"{change.name}：目标日期格已变化（原「{_target_before(change)}」"
-                        f"现「{actual_target}」）")
     new_changes = [change for change in plan.changes if change.kind == "new"]
     block = plan.insert_blocks[0] if plan.insert_blocks else None
     keys_with_cloud_rows = {person_key(c.name, c.phone) for c in plan.changes
@@ -654,6 +702,103 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
     # 只有“本地新增的客户”才要求云端不存在；同一人的第 2/3 个槽位
     # 是 kind=new 但 key 本来就有一行，不能误判为重复新增。
     new_person_keys = {person_key(c.name, c.phone) for c in new_changes} - keys_with_cloud_rows
+
+    # ---- 先把这一轮复核要读的区域全部列出来（同一时刻、同一张表）----
+    specs: list[dict[str, Any]] = []
+    slots: dict[str, int] = {}          # 名称 -> specs 下标
+    combined_span: tuple[int, int] | None = None
+
+    def add(name: str, row_from: int, row_to: int, col_from: int, col_to: int) -> None:
+        slots[name] = len(specs)
+        specs.append({
+            "file_id": plan.file_id, "worksheet_id": worksheet_id,
+            "row_from": row_from, "row_to": row_to,
+            "col_from": col_from, "col_to": col_to,
+        })
+
+    # 表头格与"这次要改的那几行"合并成**一次**矩形读取：少一次往返。
+    # 区域过大时退回原来的两次读，避免撞 5 万格上限。
+    if wanted_rows and plan.target_col:
+        lo_row = HEADER_ROW - 1                       # 0-based：表头行
+        hi_row = max(wanted_rows) - 1
+        width = max(verify_cols) - min(verify_cols) + 1
+        if (hi_row - lo_row + 1) * width <= 40000:
+            add("combined", lo_row, hi_row,
+                min(verify_cols) - 1, max(verify_cols) - 1)
+            combined_span = (lo_row, hi_row)
+    if plan.target_date and plan.target_col and combined_span is None:
+        add("header", HEADER_ROW - 1, HEADER_ROW - 1,
+            plan.target_col - 1, plan.target_col - 1)
+    if existing and wanted_rows and combined_span is None:
+        lo, hi = min(wanted_rows), max(wanted_rows)
+        add("existing", lo - 1, hi - 1,
+            min(verify_cols) - 1, max(verify_cols) - 1)
+
+    append_only_rows: list[int] = []
+    append_only_cols: list[int] = []
+    if new_changes and block is not None and block.append_only:
+        # W4：append_only 计划不会再调用 insert_rows，目标行必须仍然只有表头/空白；
+        # 否则会直接把协作者刚填的姓名/电话/地址/餐次/日期覆盖掉。
+        append_only_rows = sorted({int(c.insert_row or c.pre_row or c.row)
+                                   for c in new_changes
+                                   if (c.insert_row or c.pre_row or c.row)})
+        append_only_rows = [row for row in append_only_rows if row >= FIRST_DATA_ROW]
+        if append_only_rows:
+            cols: list[int] = []
+            for key in ("name", "phone", "address", "type", "kind",
+                        "total", "served", "left", "remark"):
+                column = int(plan.columns.get(key) or 0)
+                if column:
+                    cols.append(column)
+            if plan.target_col:
+                cols.append(int(plan.target_col))
+            append_only_cols = sorted(set(cols))
+            if append_only_cols:
+                lo, hi = min(append_only_rows), max(append_only_rows)
+                add("append_only", lo - 1, hi - 1,
+                    min(append_only_cols) - 1, max(append_only_cols) - 1)
+
+    fetched = _batch_read_grids(cli, specs)
+
+    def grid_of(name: str) -> dict[tuple[int, int], Any]:
+        index = slots.get(name)
+        return {} if index is None else fetched[index]
+
+    combined = grid_of("combined") if "combined" in slots else None
+    if plan.target_date and plan.target_col:
+        wanted = (plan.target_date.month, plan.target_date.day)
+        header = combined if combined is not None else grid_of("header")
+        text = str(header.get((HEADER_ROW - 1, plan.target_col - 1), "") or "")
+        if parse_date_header(text) != wanted:
+            problems.append(f"目标表头已变化：第 {plan.target_col} 列现在是「{text}」")
+    if existing and wanted_rows:
+        grid = combined if combined is not None else grid_of("existing")
+        for change in existing:
+            row = int(change.cloud_row or 0)
+            if row <= 0:
+                index = int(change.slot) - 1
+                if 0 <= index < len(change.cloud_before_rows):
+                    row = int(change.cloud_before_rows[index])
+            if row <= 0:
+                problems.append(f"{change.name}：计划缺少排序前云端行号，无法复核旧值")
+                continue
+            name = str(grid.get((row - 1, (plan.columns.get("name") or 1) - 1), "")).strip()
+            phone = str(grid.get((row - 1, (plan.columns.get("phone") or 3) - 1), "")).strip()
+            if person_key(name, phone) != person_key(change.name, change.phone):
+                problems.append(f"第 {row} 行的客户已变化（现在为「{name}/{phone}」）")
+                continue
+            if plan.columns.get("total"):
+                actual_total = _as_int(grid.get((row - 1, plan.columns["total"] - 1)))
+                if actual_total != int(change.total_before):
+                    problems.append(
+                        f"{change.name}：总餐次已从 {change.total_before} 变为 {actual_total}")
+            actual_target = str(
+                grid.get((row - 1, plan.target_col - 1), "") or "").strip()
+            if actual_target != _target_before(change):
+                problems.append(
+                    f"{change.name}：目标日期格已变化（原「{_target_before(change)}」"
+                    f"现「{actual_target}」）")
+
     if new_changes:
         # 新增行安全复核必须读“实际云端现有行”，不能只看 plan.append_row-1；
         # 否则协作者在计划之后把同一客户放到更下方，仍会重复追加。
@@ -680,36 +825,16 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
                 problems.append(
                     f"云端已出现客户「{key[0]}/{key[1]}」，不能再按新增行处理")
 
-        # W4：append_only 计划不会再调用 insert_rows，目标行必须仍然只有表头/空白；
-        # 否则会直接把协作者刚填的姓名/电话/地址/餐次/日期覆盖掉。
-        if block is not None and block.append_only:
-            target_rows = sorted({int(c.insert_row or c.pre_row or c.row)
-                                  for c in new_changes
-                                  if (c.insert_row or c.pre_row or c.row)})
-            target_rows = [row for row in target_rows if row >= FIRST_DATA_ROW]
-            if target_rows:
-                cols: list[int] = []
-                for key in ("name", "phone", "address", "type", "kind",
-                            "total", "served", "left", "remark"):
-                    column = int(plan.columns.get(key) or 0)
-                    if column:
-                        cols.append(column)
-                if plan.target_col:
-                    cols.append(int(plan.target_col))
-                cols = sorted(set(cols))
-                if cols:
-                    lo, hi = min(target_rows), max(target_rows)
-                    target_grid = cli.read_grid(
-                        plan.file_id, worksheet_id, lo - 1, hi - 1,
-                        min(cols) - 1, max(cols) - 1)
-                    for row in target_rows:
-                        for column in cols:
-                            text = str(target_grid.get((row - 1, column - 1), "") or "").strip()
-                            if text:
-                                problems.append(
-                                    f"新增行目标第 {row} 行已有协作者内容"
-                                    f"（{column_name(column)}={text[:20]}），拒绝覆盖")
-                                break
+        if append_only_rows and append_only_cols:
+            target_grid = grid_of("append_only")
+            for row in append_only_rows:
+                for column in append_only_cols:
+                    text = str(target_grid.get((row - 1, column - 1), "") or "").strip()
+                    if text:
+                        problems.append(
+                            f"新增行目标第 {row} 行已有协作者内容"
+                            f"（{column_name(column)}={text[:20]}），拒绝覆盖")
+                        break
 
         # 非 append-only 计划仍会先 insert_rows；但若计划插入边界已超出当前有效数据区，
         # 说明表结构/数据被协作者改动，宁可不写也让用户重新预览。
@@ -938,12 +1063,10 @@ def _apply_one_plan(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
                         "next_action": "manual_reconcile", "problems": []}
         try:
             # 只依据实际回读值重建姓名/电话/地址索引；读不到就停止写入。
-            # ``read_person_rows`` 保留作为“老回读路径”的健康检查，避免
-            # 人员列回读异常被 token 路径掩盖。
-            actual_rows = read_person_rows(cli, plan, worksheet_id,
-                                           last_row=plan.last_data_row)
-            details = read_person_row_details(cli, plan, worksheet_id,
-                                              last_row=plan.last_data_row)
+            # 「人员行」与「人员行明细」逐行语义不变地合并成一批读（每表少一次
+            # 进程启动），批量不可用时内部退回原来的两次读取。
+            actual_rows, details = _read_identity_after_sort(
+                cli, plan, worksheet_id, last_row=plan.last_data_row)
         except WpsCloudError as exc:
             reason = f"排序后无法重新定位人员行号（回读失败）：{exc}"
             emit(f"[云同步] {plan.sheet} {reason}", "ERROR")
@@ -1516,6 +1639,7 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
     emit = log or (lambda _msg, _level="INFO": None)
     plan_list = list(plans)
     calls_start = cli_call_count(cli)
+    processes_start = cli_process_count(cli)
     operation_id = new_operation_id()
     result: dict[str, Any] = {
         "status": "noop", "uncertain": False, "next_action": "", "reason": "",
@@ -1842,9 +1966,12 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
                            "next_action": next_action})
     if result_sheets:
         calls_used = cli_call_count(cli) - calls_start
+        processes_used = cli_process_count(cli) - processes_start
         spent = sum(float(item.get("elapsed_s") or 0) for item in result_sheets)
+        processes_text = (f" / 进程 {processes_used} 次"
+                          if processes_used else "")
         emit(f"[云同步] 写入阶段：{len(result_sheets)} 张表 / 云端调用 {calls_used} 次"
-             f" / 耗时合计 {spent:.1f} 秒")
+             f"{processes_text} / 耗时合计 {spent:.1f} 秒")
     if any_uncertain:
         emit("[云同步] 存在结果不确定的表：请按日志核对云端实际值，"
              "不要直接重复提交；确认后再重新预览", "ERROR")
@@ -1870,14 +1997,27 @@ def learn_row_format(cli: "KdocsCli", file_id: str, worksheet_id: int, *,
         if not cells:
             continue
         # 逐列底色：优先用 build_plan 预先读好的缓存（省接口调用）；
-        # 没有缓存时才逐列读 —— 宽表逐列读会消耗大量调用次数。
+        # 没有缓存时才逐列读 —— 宽表逐列读会消耗大量调用次数。逐列读在批量
+        # 模式下合并成一条进程（原本一列一次往返，10+ 列就是 10+ 次进程启动）。
         fills: dict[int, str] = dict(cached_fills or {})
+        spec_cell: dict[str, Any] | None
         if not fills:
-            for col in range(col_from, col_to + 1):
-                cell = cli.read_cell_format(file_id, worksheet_id, row, col)
+            specs = [{"file_id": file_id, "worksheet_id": worksheet_id,
+                      "row": row, "col": col}
+                     for col in range(col_from, col_to + 1)]
+            specs.append({"file_id": file_id, "worksheet_id": worksheet_id,
+                          "row": row, "col": col_from})
+            picked = _read_row_cells_format(cli, specs)
+            for offset, col in enumerate(range(col_from, col_to + 1)):
+                cell = picked[offset]
                 if cell and cell.get("cell_background_color"):
                     fills[col] = str(cell["cell_background_color"])
-        spec_cell = cli.read_cell_format(file_id, worksheet_id, row, col_from)
+            spec_cell = picked[-1]
+        else:
+            picked = _read_row_cells_format(
+                cli, [{"file_id": file_id, "worksheet_id": worksheet_id,
+                       "row": row, "col": col_from}])
+            spec_cell = picked[0] if picked else None
         if not spec_cell:
             continue
         fonts = spec_cell.get("fonts") or {}

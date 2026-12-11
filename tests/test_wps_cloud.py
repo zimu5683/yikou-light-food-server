@@ -2301,3 +2301,280 @@ def test_kdocs_cli_counts_cloud_calls(monkeypatch):
     cli.read_grid("F", 1, 0, 0, 0, 0)
     cli.read_grid("F", 1, 0, 0, 0, 0)
     assert cli.call_count == 2
+
+
+# ----------------------------------------------------------------------
+# 批量执行（2026-12 上传提速）：一条进程跑多条 kdocs-cli 命令
+# ----------------------------------------------------------------------
+
+class _BatchShell:
+    """把批量命令映射成 FakeCli 上的单条读取，模拟原生层"一条进程跑一批"。"""
+
+    def __init__(self, tables: dict[str, FakeCli]):
+        self.tables = tables
+        self.batches: list[list[dict]] = []
+
+    def run(self, payload: list[dict]) -> list:
+        from app.wps.android_runtime import BatchCallResult
+        self.batches.append([dict(item) for item in payload])
+        out = []
+        for index, call in enumerate(payload):
+            args = list(call["args"])
+            params = call.get("params") or {}
+            cli = self.tables.get(str(params.get("file_id")))
+            if cli is None:
+                out.append(BatchCallResult(index=index, executed=False))
+                continue
+            if args == ["sheet", "get-sheets-info"]:
+                data = {"detail": {"sheetsInfo": cli.sheets_info(params["file_id"])}}
+            elif args == ["sheet", "get-range-data"]:
+                rng = params["range"]
+                grid = cli.read_grid(params["file_id"], params["worksheet_id"],
+                                     rng["rowFrom"], rng["rowTo"],
+                                     rng["colFrom"], rng["colTo"],
+                                     with_format=len(payload) and False)
+                data = {"detail": {"rangeData": [
+                    {"originRow": r, "originCol": c,
+                     "cellText": str(v)} for (r, c), v in grid.items()]}}
+            else:
+                raise AssertionError(f"未预期的批量命令：{args}")
+            import json as _json
+            out.append(BatchCallResult(index=index, executed=True, exit_code=0,
+                                       stdout=_json.dumps({"code": 0, "data": data})))
+        return out
+
+
+def _fake_kdocs_cli(monkeypatch, shell: _BatchShell, *, supported: bool = True):
+    """构造一个不查磁盘的 KdocsCli，并把批量原语接到 ``shell`` 上。"""
+    from app.wps import android_runtime as rt
+    from app.wps import cli as wps_cli
+
+    monkeypatch.setattr(rt, "is_android", lambda: True)
+    monkeypatch.setattr(rt, "supports_batch", lambda: supported)
+
+    def run_cli_batch(payload, *, timeout_ms=300_000):
+        return shell.run(payload)
+
+    monkeypatch.setattr(rt, "run_cli_batch", run_cli_batch)
+    # 逐条路径（不支持批量时）也要能跑：用同一份批量壳模拟单条响应。
+    def run_cli(args, params=None, *, timeout_ms=300_000):
+        result = shell.run([{"args": list(args), "params": params}])[0]
+        return rt.ExecResult(exit_code=result.exit_code, stdout=result.stdout,
+                             stderr=result.stderr, timed_out=result.timed_out,
+                             error_code=result.error_code)
+
+    monkeypatch.setattr(rt, "run_cli", run_cli)
+    cli = wps_cli.KdocsCli.__new__(wps_cli.KdocsCli)
+    cli.path = "/fake/kdocs-cli"
+    cli.timeout = 5
+    cli.token = None
+    cli.call_count = 0
+    cli.process_count = 0
+    cli._batch_log = None
+    return cli
+
+
+def test_sheets_info_many_uses_one_process_and_matches_counts(monkeypatch):
+    """3 张表的子表信息在一条进程里读完：进程 +1、调用 +3。"""
+    tables = {fid: FakeCli(make_grid(BASE_HEADER, [])) for fid in ("F1", "F2", "F3")}
+    shell = _BatchShell(tables)
+    cli = _fake_kdocs_cli(monkeypatch, shell)
+    infos = cli.sheets_info_many(["F1", "F2", "F3"])
+    assert set(infos) == {"F1", "F2", "F3"}
+    assert infos["F1"][0]["sheetId"] == 1
+    assert len(shell.batches) == 1 and len(shell.batches[0]) == 3
+    assert cli.process_count == 1 and cli.call_count == 3
+
+
+def test_sheets_info_many_without_batch_falls_back(monkeypatch):
+    """不支持批量的运行环境逐条读，行为与原来完全一致。"""
+    tables = {fid: FakeCli(make_grid(BASE_HEADER, [])) for fid in ("F1", "F2")}
+    shell = _BatchShell(tables)
+    cli = _fake_kdocs_cli(monkeypatch, shell, supported=False)
+    infos = cli.sheets_info_many(["F1", "F2"])
+    assert set(infos) == {"F1", "F2"}
+    # 逐条执行：每条命令各起一条进程（批量路径下同样是两条查询，但只起 1 条进程）。
+    assert len(shell.batches) == 2 and all(len(item) == 1 for item in shell.batches)
+    assert cli.process_count == 2
+
+
+def test_batch_unexecuted_is_retryable_and_partial_is_not(monkeypatch):
+    """整批没执行 → 可安全重跑；执行到一半失败 → 绝不自动重放。"""
+    from app.wps import android_runtime as rt
+    from app.wps import cli as wps_cli
+
+    results = [rt.BatchCallResult(index=0, executed=False),
+               rt.BatchCallResult(index=1, executed=False)]
+    monkeypatch.setattr(rt, "is_android", lambda: True)
+    monkeypatch.setattr(rt, "supports_batch", lambda: True)
+    monkeypatch.setattr(rt, "run_cli_batch", lambda *a, **k: list(results))
+    cli = wps_cli.KdocsCli.__new__(wps_cli.KdocsCli)
+    cli.timeout, cli.token, cli.call_count, cli.process_count = 5, None, 0, 0
+    cli._batch_log = None
+    with cli.batch() as batch:
+        batch.call("sheet", "get-sheets-info", params={"file_id": "F1"})
+        batch.call("sheet", "get-sheets-info", params={"file_id": "F2"})
+    with pytest.raises(wps_cli.WpsBatchError) as not_run:
+        batch.flush()
+    assert not_run.value.retryable is True and not_run.value.executed_count == 0
+
+    results[0] = rt.BatchCallResult(
+        index=0, executed=True, exit_code=0,
+        stdout='{"code": 0, "data": {"detail": {"sheetsInfo": []}}}')
+    results[1] = rt.BatchCallResult(index=1, executed=False)
+    with cli.batch() as batch:
+        batch.call("sheet", "get-sheets-info", params={"file_id": "F1"})
+        batch.call("sheet", "get-sheets-info", params={"file_id": "F2"})
+    with pytest.raises(wps_cli.WpsBatchError) as partial:
+        batch.flush()
+    assert partial.value.retryable is False
+    assert partial.value.executed_count == 1
+
+
+class MultiTableBatchCli(FakeCli):
+    """按 file_id 分表、且支持批量读取的 FakeCli（用于验证建计划分阶段）。"""
+
+    def __init__(self, grids: dict[str, dict[tuple[int, int], str]]):
+        super().__init__({})
+        self.grids = {fid: dict(grid) for fid, grid in grids.items()}
+        self.batch_processes = 0
+        self._in_batch = False
+
+    @staticmethod
+    def batch_supported():
+        return True
+
+    def _proc(self):
+        if not self._in_batch:
+            self.batch_processes += 1
+
+    def sheets_info(self, file_id: str):
+        self._proc()
+        return [{"sheetId": 1, "sheetName": "Sheet1", "rowTo": 200, "colTo": 50}]
+
+    def read_grid(self, file_id, worksheet_id, row_from, row_to, col_from, col_to,
+                  *, with_format: bool = False):
+        self._proc()
+        source = self.grids.get(file_id, {})
+        hits = {k: v for k, v in source.items()
+                if row_from <= k[0] <= row_to and col_from <= k[1] <= col_to}
+        if with_format:
+            return {k: {"text": str(v), "fill": "#FFFFFFFF"} for k, v in hits.items()}
+        return hits
+
+    def sheets_info_many(self, file_ids):
+        self._proc()
+        self._in_batch = True
+        try:
+            return {fid: self.sheets_info(fid) for fid in file_ids}
+        finally:
+            self._in_batch = False
+
+    def read_grids_many(self, specs):
+        self._proc()
+        self._in_batch = True
+        try:
+            return [self.read_grid(spec["file_id"], spec["worksheet_id"],
+                                   spec["row_from"], spec["row_to"],
+                                   spec["col_from"], spec["col_to"],
+                                   with_format=bool(spec.get("with_format")))
+                    for spec in specs]
+        finally:
+            self._in_batch = False
+
+
+def _seven_table_setup():
+    sheets = ["东湖中餐", "东湖晚餐", "衣锦中餐", "衣锦晚餐",
+              "医学院中餐", "医学院晚餐", "杭电午餐"]
+    grids = {f"guid-{index}": make_grid(BASE_HEADER, [
+        {0: "老客户", 1: "b6", 2: "13800000001", 4: "1",
+         5: "中餐", 6: "经济", 7: "3", 8: "=SUM(D3)", 9: "=H3-I3"},
+    ]) for index, _sheet in enumerate(sheets)}
+    tables = {sheet: {"file_id": f"guid-{index}"} for index, sheet in enumerate(sheets)}
+    orders = {sheet: [CloudOrder(sheet, "新客户", "b6", "13800000002",
+                                 "中餐", "经济", 6)] for sheet in sheets}
+    return sheets, grids, tables, orders
+
+
+def test_build_plan_prefetch_merges_cloud_reads(monkeypatch):
+    """7 张表的建计划只起 3 条进程（子表信息 / 整表 / 参考格式各一条）。"""
+    sheets, grids, tables, orders = _seven_table_setup()
+    cli = MultiTableBatchCli(grids)
+    plans = build_plan(cli, local_orders=orders, tables=tables,
+                       target=dt.date(2026, 9, 11), ledger=None,
+                       log=lambda _m: None)
+    assert len(plans) == len(sheets)
+    assert cli.batch_processes <= 3, f"建计划起了 {cli.batch_processes} 条进程"
+    assert all(plan.target_col == 5 for plan in plans)
+    assert all(plan.format_fills for plan in plans), "参考格式必须在后处理阶段补齐"
+
+
+def test_build_plan_prefetch_equivalent_to_sequential_reads():
+    """批量预取与逐表读取产出完全相同的计划（只比较业务字段）。"""
+    sheets, grids, tables, orders = _seven_table_setup()
+    batched = build_plan(MultiTableBatchCli(grids), local_orders=orders,
+                         tables=tables, target=dt.date(2026, 9, 11), ledger=None,
+                         log=lambda _m: None)
+
+    class SingleTableCli(FakeCli):
+        def __init__(self, grids_):
+            super().__init__({})
+            self.grids = grids_
+
+        def sheets_info(self, file_id):
+            return [{"sheetId": 1, "sheetName": "Sheet1", "rowTo": 200, "colTo": 50}]
+
+        def read_grid(self, file_id, worksheet_id, row_from, row_to,
+                      col_from, col_to, *, with_format=False):
+            source = self.grids.get(file_id, {})
+            hits = {k: v for k, v in source.items()
+                    if row_from <= k[0] <= row_to and col_from <= k[1] <= col_to}
+            if with_format:
+                return {k: {"text": str(v), "fill": "#FFFFFFFF"} for k, v in hits.items()}
+            return hits
+
+    sequential = build_plan(SingleTableCli(grids), local_orders=orders,
+                            tables=tables, target=dt.date(2026, 9, 11), ledger=None,
+                            log=lambda _m: None)
+
+    def shape(plans):
+        return [(plan.sheet, plan.target_col, plan.target_header, plan.columns,
+                 plan.format_fills, plan.needs_format,
+                 [(c.kind, c.name, c.phone, c.total_after) for c in plan.changes])
+                for plan in plans]
+
+    assert shape(batched) == shape(sequential)
+
+
+def test_learn_row_format_batches_column_format_reads():
+    """没有缓存底色时，逐列读格式合并成一批（原本一列一次往返）。"""
+    from app.wps.executor import learn_row_format
+
+    class RowCli(FakeCli):
+        def __init__(self):
+            super().__init__({(2, 0): "老客户"})
+            self.many_calls = 0
+            self.single_calls = 0
+
+        @staticmethod
+        def batch_supported():
+            return True
+
+        def read_cell_format(self, file_id, worksheet_id, row, col):
+            self.single_calls += 1
+            return {"cell_background_color": "#FF00FF00",
+                    "fonts": {"name": "宋体", "size": 10},
+                    "alignment": {"horizontal": "center", "vertical": "center"}}
+
+        def read_cell_formats_many(self, specs):
+            self.many_calls += 1
+            return [{"cell_background_color": "#FF00FF00",
+                     "fonts": {"name": "宋体", "size": 10},
+                     "alignment": {"horizontal": "center", "vertical": "center"}}
+                    for _spec in specs]
+
+    cli = RowCli()
+    spec = learn_row_format(cli, "F1", 1, col_from=1, col_to=6, rows=[3])
+    assert spec and spec["font_name"] == "宋体"
+    assert cli.many_calls == 1 and cli.single_calls == 0
+    assert spec["fills"] and len(spec["fills"]) == 6

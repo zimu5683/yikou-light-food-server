@@ -448,6 +448,351 @@ object WpsRuntime {
     ): String? = WpsRuntimeInternals.classifyCliFailure(exitCode, stdout, stderr, timedOut)
 
     // ------------------------------------------------------------------
+    // 批量命令执行（WPS 上传提速：一次 proot 进程跑一批 kdocs-cli 命令）
+    // ------------------------------------------------------------------
+    /**
+     * 一次进程内顺序执行一批 kdocs-cli 命令，返回 JSON 字符串。
+     *
+     * ``callsJson`` 形如 ``[{"args":["sheet","get-range-data"],"params":{...}|null}]``；
+     * params 写进临时文件、命令行用 ``--file`` 传入，因此 token 不会出现在命令行或
+     * 批量脚本里。每条命令的 stdout/stderr 写独立文件并**保留**给 Python 读取
+     * （Python 读完删除），params 文件与脚本由 Kotlin 清理。
+     *
+     * 返回 ``{"ok":bool,"errorCode":…,"message":…,"timedOut":bool,"results":[…]}``，
+     * results 覆盖全部入参下标：``{"index","executed","exitCode","outFile","errFile","errorCode"}``。
+     * 未出现在 meta 里的命令视为没执行（executed=false、exitCode=-1）；超时场景额外
+     * 按 out/err 文件是否存在推断「已经开始执行」，供上层按「部分执行/不确定」收尾，
+     * **不得自动重放**。运行期不可用/崩溃时 ok=false + errorCode，仍尽量返回 results。
+     */
+    @JvmStatic
+    fun runBatchJson(callsJson: String, timeoutMs: Int): String {
+        // 1. 解析入参；坏 JSON 不知道调用条数，只能返回空 results。
+        val calls = ArrayList<Pair<List<String>, String?>>()
+        try {
+            val array = JSONArray(callsJson)
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index)
+                    ?: throw IllegalArgumentException("第 $index 项不是 JSON 对象")
+                val argsArray = item.optJSONArray("args")
+                    ?: throw IllegalArgumentException("第 $index 项缺少 args")
+                val args = ArrayList<String>(argsArray.length())
+                for (argIndex in 0 until argsArray.length()) {
+                    args.add(argsArray.getString(argIndex))
+                }
+                val paramsValue = item.opt("params")
+                val paramsJson: String? = when {
+                    paramsValue == null || paramsValue === JSONObject.NULL -> null
+                    paramsValue is JSONObject -> paramsValue.toString()
+                    else -> throw IllegalArgumentException("第 $index 项 params 必须是 JSON 对象")
+                }
+                calls.add(args to paramsJson)
+            }
+        } catch (exc: Throwable) {
+            return batchPayload(
+                ok = false,
+                errorCode = "RUNTIME_CRASHED",
+                message = "非法批量参数：${exc.message}",
+                timedOut = false,
+                results = JSONArray(),
+            )
+        }
+        if (calls.isEmpty()) {
+            // 空批次无需起进程，直接成功返回空结果。
+            return batchPayload(true, null, "", false, JSONArray())
+        }
+
+        // 2. 运行期可用性检查，口径与 runCommand 完全一致。
+        val ctx = appContext ?: return batchFailure(
+            "RUNTIME_UNAVAILABLE", "Android 运行时未初始化", calls.size)
+        val expected = runtimeBinaryFiles(ctx)
+        val missing = expected.filter { !it.isFile }
+        if (missing.isNotEmpty()) {
+            return batchFailure(
+                "PROOT_MISSING",
+                "运行时组件缺失：" + missing.joinToString("、") { it.name },
+                calls.size,
+            )
+        }
+        val nativeDir = expected.first().parentFile ?: File(nativeLibraryDir)
+        val proot = File(nativeDir, "libproot.so")
+        val kdocs = File(nativeDir, "libkdocs_cli.so")
+        val shim = File(nativeDir, "libxdgopen_shim.so")
+        if (!File(WpsRuntimeInternals.SYSTEM_SHELL).isFile) {
+            return batchFailure(
+                "SHELL_MISSING",
+                "系统 shell 缺失：${WpsRuntimeInternals.SYSTEM_SHELL}",
+                calls.size,
+            )
+        }
+        val wpsDir = wpsDir(ctx)
+        val tmpDir = File(wpsDir, "tmp").apply { mkdirs() }
+        val resolvConf = File(wpsDir, "resolv.conf")
+        if (!resolvConf.isFile || resolvConf.length() == 0L) {
+            refreshResolvConf(ctx)
+        }
+        if (!resolvConf.isFile || resolvConf.readText().isBlank()) {
+            return batchFailure("DNS_CONFIG_EMPTY", "未获取到 DNS 配置", calls.size)
+        }
+
+        // 3. 每条命令写独立 params 文件与输出文件；out/err 保留给 Python 读。
+        val authUrlFile = File(wpsDir, AUTH_URL_FILE)
+        val batchDir = File(tmpDir, "batch-${UUID.randomUUID()}")
+        var entrySpecs: List<BatchEntry> = emptyList()
+        var scriptFile: File? = null
+        var processToCleanup: Process? = null
+        try {
+            if (!batchDir.mkdirs() && !batchDir.isDirectory) {
+                throw IllegalStateException("无法创建批量临时目录：${batchDir.absolutePath}")
+            }
+            val specs = ArrayList<BatchEntry>(calls.size)
+            for ((index, call) in calls.withIndex()) {
+                val (args, paramsJson) = call
+                // token 只在 params 文件里；命令行只出现 --file 路径。
+                val paramsFile = paramsJson?.let {
+                    File(batchDir, "params-$index.json").apply { writeText(it, Charsets.UTF_8) }
+                }
+                specs.add(
+                    BatchEntry(
+                        args = args,
+                        paramsFile = paramsFile?.absolutePath,
+                        outFile = File(batchDir, "out-$index.txt").absolutePath,
+                        errFile = File(batchDir, "err-$index.txt").absolutePath,
+                    ),
+                )
+            }
+            entrySpecs = specs
+            val metaFile = File(batchDir, "meta.txt")
+            val script = WpsRuntimeInternals.buildBatchScript(
+                kdocsPath = kdocs.absolutePath,
+                metaFile = metaFile.absolutePath,
+                entries = entrySpecs,
+            )
+            val scriptTarget = File(batchDir, "run.sh")
+            scriptTarget.writeText(script, Charsets.UTF_8)
+            scriptFile = scriptTarget
+
+            // 4. 起一个 proot 进程跑完整脚本；环境变量与 runCommand 保持一致。
+            val builder = ProcessBuilder(
+                WpsRuntimeInternals.buildBatchCommand(
+                    prootPath = proot.absolutePath,
+                    shimPath = shim.absolutePath,
+                    resolvConfPath = resolvConf.absolutePath,
+                    scriptPath = scriptTarget.absolutePath,
+                ),
+            )
+            builder.directory(File(wpsDir, "home"))
+            val env = builder.environment()
+            env["HOME"] = File(wpsDir, "home").absolutePath
+            env["XDG_CONFIG_HOME"] = File(wpsDir, "home/.config").absolutePath
+            env["SSL_CERT_FILE"] = File(wpsDir, "cacert.pem").absolutePath
+            env["YIKOU_AUTH_URL_FILE"] = authUrlFile.absolutePath
+            env["PROOT_TMP_DIR"] = tmpDir.absolutePath
+            env["TMPDIR"] = tmpDir.absolutePath
+            env["PROOT_LOADER"] = File(nativeDir, PROOT_LOADER).absolutePath
+            env["LANG"] = "C.UTF-8"
+            env["LC_ALL"] = "C.UTF-8"
+            env["PATH"] = WpsRuntimeInternals.RUNTIME_PATH
+
+            val started = builder.start()
+            processToCleanup = started
+            val stdoutBuffer = ByteArrayOutputStream()
+            val stderrBuffer = ByteArrayOutputStream()
+            val outThread = Thread { copyStream(started.inputStream, stdoutBuffer) }
+            val errThread = Thread { copyStream(started.errorStream, stderrBuffer) }
+            outThread.start()
+            errThread.start()
+
+            var timedOut = false
+            if (!started.waitFor(timeoutMs.toLong(), TimeUnit.MILLISECONDS)) {
+                timedOut = true
+                started.destroyForcibly()
+                started.waitFor(2, TimeUnit.SECONDS)
+            }
+            outThread.join(1_000)
+            errThread.join(1_000)
+            val processExit = try {
+                started.exitValue()
+            } catch (_: Throwable) {
+                -1
+            }
+            val shellStdout = stdoutBuffer.toString(Charsets.UTF_8.name())
+            val shellStderr = stderrBuffer.toString(Charsets.UTF_8.name())
+
+            // 5. 读 meta：只有写进去的命令才算「真的执行过」。
+            val executed = readBatchMeta(metaFile)
+            metaFile.delete()
+            var errorCode: String? = null
+            var message = ""
+            if (timedOut) {
+                errorCode = "TIMEOUT"
+                message = "批量执行超时（${timeoutMs / 1000} 秒）已中止；" +
+                    "未确认完成的命令不得自动重放"
+            } else if (processExit != 0) {
+                // 逐条退出码写进 meta 后脚本会 break，脚本正常结束应为 0；
+                // 非零说明 sh/proot 自身失败（脚本打不开、被信号杀死等）。
+                errorCode = classifyError(processExit, shellStdout, shellStderr, false)
+                    ?: "RUNTIME_CRASHED"
+                message = shellStderr.trim().take(300).ifBlank {
+                    "批量脚本异常退出（exit=$processExit）"
+                }
+            }
+            val results = buildBatchResults(
+                count = calls.size,
+                executed = executed,
+                timedOut = timedOut,
+                entries = entrySpecs,
+                batchErrorCode = errorCode,
+            )
+            return batchPayload(
+                ok = errorCode == null,
+                errorCode = errorCode,
+                message = message,
+                timedOut = timedOut,
+                results = results,
+            )
+        } catch (exc: Throwable) {
+            val errorCode = classifyError(-1, "", exc.message ?: "", false) ?: "RUNTIME_CRASHED"
+            return batchPayload(
+                ok = false,
+                errorCode = errorCode,
+                message = "${exc.javaClass.simpleName}: ${exc.message}",
+                timedOut = false,
+                results = buildBatchResults(
+                    count = calls.size,
+                    executed = emptyMap(),
+                    timedOut = false,
+                    entries = entrySpecs,
+                    batchErrorCode = errorCode,
+                ),
+            )
+        } finally {
+            try {
+                processToCleanup?.destroy()
+            } catch (_: Throwable) {
+                // ignore
+            }
+            // 只删命令入参与脚本；out/err 留给 Python 读完再删。
+            for (spec in entrySpecs) {
+                try {
+                    spec.paramsFile?.let { File(it).delete() }
+                } catch (_: Throwable) {
+                    // ignore
+                }
+            }
+            try {
+                scriptFile?.delete()
+            } catch (_: Throwable) {
+                // ignore
+            }
+        }
+    }
+
+    /** 批量级失败（还没起进程/启动异常）：results 仍按入参下标补齐「未执行」。 */
+    private fun batchFailure(errorCode: String, message: String, count: Int): String =
+        batchPayload(
+            ok = false,
+            errorCode = errorCode,
+            message = message,
+            timedOut = false,
+            results = buildBatchResults(count, emptyMap(), false),
+        )
+
+    /** 把 meta 里的 ``<index>:rc:<code>`` 解析成 index → 退出码；重复的以第一次为准。 */
+    private fun readBatchMeta(metaFile: File): Map<Int, Int> {
+        val executed = linkedMapOf<Int, Int>()
+        if (!metaFile.isFile) return executed
+        try {
+            for (line in metaFile.readLines()) {
+                val parts = line.trim().split(":rc:")
+                if (parts.size != 2) continue
+                val index = parts[0].toIntOrNull() ?: continue
+                val exitCode = parts[1].trim().toIntOrNull() ?: continue
+                if (!executed.containsKey(index)) executed[index] = exitCode
+            }
+        } catch (_: Throwable) {
+            // 进程被强杀时 meta 可能只写了一半，能读多少读多少。
+        }
+        return executed
+    }
+
+    /**
+     * 组装 results：覆盖全部入参下标，未执行也返回（executed=false、exitCode=-1）。
+     *
+     * errorCode 规则：执行过且有明确退出码的命令，用 err 文件内容走
+     * [classifyError] 得到自己的错误码；未执行/退出码未知的命令继承批量级错误码。
+     */
+    private fun buildBatchResults(
+        count: Int,
+        executed: Map<Int, Int>,
+        timedOut: Boolean,
+        entries: List<BatchEntry> = emptyList(),
+        batchErrorCode: String? = null,
+    ): JSONArray {
+        val results = JSONArray()
+        for (index in 0 until count) {
+            val spec = entries.getOrNull(index)
+            val exitCode = executed[index]
+            // 超时被强杀时 meta 来不及写：out/err 文件在命令启动重定向时就已创建，
+            // 存在即说明该条已经开始执行（不能当成「没执行」安全重放）。
+            val startedButUnrecorded = timedOut && spec != null &&
+                (File(spec.outFile).isFile || File(spec.errFile).isFile)
+            val executedEntry = exitCode != null || startedButUnrecorded
+            val effectiveExitCode = exitCode ?: -1
+            val entryErrorCode = when {
+                exitCode != null && exitCode != 0 && spec != null ->
+                    // 与单命令路径同口径：stdout/stderr 一起看，DNS/TLS 等能分类。
+                    classifyError(
+                        exitCode,
+                        readTextCapped(File(spec.outFile)),
+                        readTextCapped(File(spec.errFile)),
+                        false,
+                    )
+                exitCode != null -> null
+                // 没执行/退出码未知：批量级错误码是唯一可用的诊断（可能为 null）。
+                else -> batchErrorCode
+            }
+            results.put(JSONObject(mapOf(
+                "index" to index,
+                "executed" to executedEntry,
+                "exitCode" to effectiveExitCode,
+                "outFile" to (spec?.outFile ?: ""),
+                "errFile" to (spec?.errFile ?: ""),
+                "errorCode" to entryErrorCode,
+            )))
+        }
+        return results
+    }
+
+    /** 读错误文件用于分类；只取前 4 KiB，避免把大输出读进内存。 */
+    private fun readTextCapped(file: File): String {
+        if (!file.isFile) return ""
+        return try {
+            file.inputStream().use { stream ->
+                val buffer = ByteArray(4096)
+                val read = stream.read(buffer)
+                if (read <= 0) "" else String(buffer, 0, read, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** 批量执行统一返回结构；results 必须覆盖全部入参下标。 */
+    private fun batchPayload(
+        ok: Boolean,
+        errorCode: String?,
+        message: String,
+        timedOut: Boolean,
+        results: JSONArray,
+    ): String = JSONObject(mapOf(
+        "ok" to ok,
+        "errorCode" to errorCode,
+        "message" to message,
+        "timedOut" to timedOut,
+        "results" to results,
+    )).toString()
+
+    // ------------------------------------------------------------------
     // 认证
     // ------------------------------------------------------------------
     @JvmStatic

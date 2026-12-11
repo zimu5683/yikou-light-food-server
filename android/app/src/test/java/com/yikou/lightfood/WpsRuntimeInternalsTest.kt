@@ -114,4 +114,121 @@ class WpsRuntimeInternalsTest {
         assertFalse(WpsRuntimeInternals.isSupportedAuthUrl("javascript:alert(1)"))
         assertFalse(WpsRuntimeInternals.isSupportedAuthUrl(""))
     }
+
+    // ------------------------------------------------------------------
+    // 批量执行（一次 proot 进程跑一批命令）
+    // ------------------------------------------------------------------
+    private val batchDir = "/data/user/0/app/files/wps/tmp/batch-abc"
+
+    private fun batchEntry(
+        index: Int,
+        args: List<String> = listOf("sheet", "get-range-data"),
+        paramsFile: String? = null,
+    ): BatchEntry = BatchEntry(
+        args = args,
+        paramsFile = paramsFile,
+        outFile = "$batchDir/out-$index.txt",
+        errFile = "$batchDir/err-$index.txt",
+    )
+
+    @Test
+    fun buildBatchCommand_usesProotBindsAndSystemShell() {
+        val command = WpsRuntimeInternals.buildBatchCommand(
+            prootPath = "/data/app/lib/arm64/libproot.so",
+            shimPath = "/data/app/lib/arm64/libxdgopen_shim.so",
+            resolvConfPath = "/data/user/0/app/files/wps/resolv.conf",
+            scriptPath = "$batchDir/run.sh",
+        )
+        assertEquals(
+            listOf(
+                "/data/app/lib/arm64/libproot.so",
+                "-b", "/data/user/0/app/files/wps/resolv.conf:/etc/resolv.conf",
+                "-b", "/data/app/lib/arm64/libxdgopen_shim.so:/usr/bin/xdg-open",
+                "/system/bin/sh",
+                "$batchDir/run.sh",
+            ),
+            command,
+        )
+        assertEquals("/system/bin/sh", WpsRuntimeInternals.SYSTEM_SHELL)
+    }
+
+    @Test
+    fun buildBatchScript_redirectsOutputsAndRecordsMetaPerEntry() {
+        val script = WpsRuntimeInternals.buildBatchScript(
+            kdocsPath = "/data/app/lib/arm64/libkdocs_cli.so",
+            metaFile = "$batchDir/meta.txt",
+            entries = listOf(
+                batchEntry(0, paramsFile = "$batchDir/params-0.json"),
+                batchEntry(1, args = listOf("sheet", "update-range")),
+            ),
+        )
+
+        assertTrue(script.startsWith("#!/system/bin/sh\n"))
+        // 所有命令必须包在一轮循环里，否则 POSIX sh 的 break 在循环外不生效，
+        // 失败后仍会继续跑后面的命令（等于自动重放）。
+        assertTrue(script.contains("\nfor _yikou_batch in 1; do\n"))
+        assertTrue(script.endsWith("done\n"))
+        assertTrue(script.indexOf("for _yikou_batch") <
+            script.indexOf("'$batchDir/out-0.txt'"))
+        assertTrue(script.indexOf("'$batchDir/out-1.txt'") < script.indexOf("done\n"))
+        // 每条命令都出现，且 stdout/stderr 各自重定向到独立文件。
+        assertEquals(2, Regex("libkdocs_cli\\.so' ").findAll(script).count())
+        assertTrue(script.contains("'$batchDir/out-0.txt'"))
+        assertTrue(script.contains("'$batchDir/err-0.txt'"))
+        assertTrue(script.contains(" > '$batchDir/out-0.txt' 2> '$batchDir/err-0.txt'"))
+        assertTrue(script.contains(" > '$batchDir/out-1.txt' 2> '$batchDir/err-1.txt'"))
+        // params 只通过 --file 传，且只给带 params 的那一条加。
+        assertTrue(script.contains(" --file '$batchDir/params-0.json' >"))
+        assertEquals(1, Regex("--file").findAll(script).count())
+        // meta 逐条记录 <index>:rc:<code>，rc != 0 立即 break。
+        assertTrue(script.contains("printf '%s\\n' \"0:rc:\$rc\" >> '$batchDir/meta.txt'"))
+        assertTrue(script.contains("printf '%s\\n' \"1:rc:\$rc\" >> '$batchDir/meta.txt'"))
+        assertEquals(2, Regex("if \\[ \"\\\$rc\" -ne 0 \\]; then break; fi")
+            .findAll(script).count())
+    }
+
+    @Test
+    fun buildBatchScript_quotesSpacesAndSingleQuotesSafely() {
+        val script = WpsRuntimeInternals.buildBatchScript(
+            kdocsPath = "/data/app/lib/arm64/libkdocs_cli.so",
+            metaFile = "$batchDir/meta.txt",
+            entries = listOf(
+                BatchEntry(
+                    args = listOf("sheet", "it's a test", "two words"),
+                    paramsFile = "$batchDir/params 0's.json",
+                    outFile = "$batchDir/out 0'.txt",
+                    errFile = "$batchDir/err-0.txt",
+                ),
+            ),
+        )
+
+        // ' → '\'' ，含空格/单引号的参数与路径都不能提前闭合单引号。
+        assertTrue(script.contains("'it'\\''s a test'"))
+        assertTrue(script.contains("'two words'"))
+        assertTrue(script.contains("--file '$batchDir/params 0'\\''s.json'"))
+        assertTrue(script.contains("'$batchDir/out 0'\\''.txt'"))
+    }
+
+    @Test
+    fun shellQuote_wrapsAndEscapes() {
+        assertEquals("'/data/a b'", WpsRuntimeInternals.shellQuote("/data/a b"))
+        assertEquals("'it'\\''s'", WpsRuntimeInternals.shellQuote("it's"))
+        assertEquals("''", WpsRuntimeInternals.shellQuote(""))
+        // 反引号 / $ / 分号在单引号里都是普通字符，不需要额外处理。
+        assertEquals("'a\$(rm -rf /);`b`'", WpsRuntimeInternals.shellQuote("a\$(rm -rf /);`b`"))
+    }
+
+    @Test
+    fun buildBatchScript_emptyEntriesHasOnlyShebang() {
+        val script = WpsRuntimeInternals.buildBatchScript(
+            kdocsPath = "/data/app/lib/arm64/libkdocs_cli.so",
+            metaFile = "$batchDir/meta.txt",
+            entries = emptyList(),
+        )
+        assertTrue(script.startsWith("#!/system/bin/sh\n"))
+        assertTrue(script.contains("for _yikou_batch in 1; do\n"))
+        assertTrue(script.endsWith("done\n"))
+        assertFalse(script.contains("rc="))
+        assertFalse(script.contains("--file"))
+    }
 }

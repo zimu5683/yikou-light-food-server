@@ -1,6 +1,19 @@
 package com.yikou.lightfood
 
 /**
+ * 批量执行里的一条 kdocs-cli 命令。
+ *
+ * ``paramsFile`` 为 null 表示不要 ``--file``；outFile/errFile 是宿主侧绝对路径，
+ * 由 sh 直接重定向写入，Python 执行完负责读取并删除。
+ */
+data class BatchEntry(
+    val args: List<String>,
+    val paramsFile: String?,
+    val outFile: String,
+    val errFile: String,
+)
+
+/**
  * WpsRuntime 的纯函数部分，刻意不依赖 Android Context/Process，便于 JVM 单测。
  * 真机执行路径在 WpsRuntime.runCommand() 中，只负责把这里的字符串/命令接过去。
  */
@@ -53,6 +66,81 @@ object WpsRuntimeInternals {
         }
         return command
     }
+
+    // ------------------------------------------------------------------
+    // 批量执行（一次 proot 进程顺序跑一批 kdocs-cli 命令）
+    // ------------------------------------------------------------------
+
+    /**
+     * 批量脚本交给的系统 shell。
+     *
+     * proot 默认用宿主根，因此 Android 上的 ``/system/bin/sh`` 一定可见；
+     * 这比依赖 proot 内 guest 的 shell 更稳，也能在 Kotlin 侧提前探测缺失。
+     */
+    const val SYSTEM_SHELL: String = "/system/bin/sh"
+
+    /** 单引号安全转义（POSIX sh）：内部 ' → '\''，含空格/引号的路径与参数原样传递。 */
+    fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+    /**
+     * 生成批量执行脚本：逐条顺序执行 kdocs-cli。
+     *
+     * * 每条的 stdout/stderr 各自重定向到 outFile/errFile，Python 之后按文件读结果；
+     * * 每条执行完立刻把 ``"<index>:rc:<code>"`` 追加到 metaFile —— 只有出现在
+     *   meta 里的命令才算「真的执行过」，进程被杀时据此区分没轮到 vs 执行过；
+     * * rc != 0 立即 break：批量路径**绝不自动重放**，降级/收尾由上层决定。
+     *
+     * 所有命令包在一轮 ``for`` 循环里，``break`` 才能真正终止后续命令（POSIX sh
+     * 的 ``break`` 在循环外不会生效）；循环正常结束或被 break 时脚本退出码都是 0，
+     * 因此进程级非零退出只可能来自 sh/proot 自身故障。
+     *
+     * kdocsPath / metaFile / args / paramsFile 全部经过 [shellQuote]；token 只存在于
+     * params 文件，脚本与命令行都不会出现。
+     */
+    fun buildBatchScript(
+        kdocsPath: String,
+        metaFile: String,
+        entries: List<BatchEntry>,
+    ): String {
+        val quotedMeta = shellQuote(metaFile)
+        val script = StringBuilder()
+        script.append("#!").append(SYSTEM_SHELL).append('\n')
+        script.append("# WpsRuntime.runBatchJson 生成：路径均已单引号转义，勿手工编辑。\n")
+        script.append("for _yikou_batch in 1; do\n")
+        for ((index, entry) in entries.withIndex()) {
+            script.append(shellQuote(kdocsPath))
+            for (arg in entry.args) {
+                script.append(' ').append(shellQuote(arg))
+            }
+            entry.paramsFile?.let { script.append(" --file ").append(shellQuote(it)) }
+            script.append(" > ").append(shellQuote(entry.outFile))
+            script.append(" 2> ").append(shellQuote(entry.errFile)).append('\n')
+            script.append("rc=$?\n")
+            script.append("printf '%s\\n' \"").append(index).append(":rc:\$rc\" >> ")
+            script.append(quotedMeta).append('\n')
+            script.append("if [ \"\$rc\" -ne 0 ]; then break; fi\n")
+        }
+        script.append("done\n")
+        return script.toString()
+    }
+
+    /**
+     * proot 启动参数：与单命令路径相同的 DNS/浏览器绑定，再交给系统 sh 执行脚本。
+     *
+     * ``proot -b <resolv>:/etc/resolv.conf -b <shim>:/usr/bin/xdg-open /system/bin/sh <script>``
+     */
+    fun buildBatchCommand(
+        prootPath: String,
+        shimPath: String,
+        resolvConfPath: String,
+        scriptPath: String,
+    ): List<String> = listOf(
+        prootPath,
+        "-b", "$resolvConfPath:/etc/resolv.conf",
+        "-b", "$shimPath:/usr/bin/xdg-open",
+        SYSTEM_SHELL,
+        scriptPath,
+    )
 
     /** 授权 URL 只允许 http/https，防止 xdg shim 写入 file:// 等被拉起。 */
     fun isSupportedAuthUrl(url: String): Boolean {

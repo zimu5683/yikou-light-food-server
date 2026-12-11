@@ -182,6 +182,150 @@ def run_cli(args: Sequence[str], params: Mapping[str, Any] | None = None, *,
     return result
 
 
+@dataclass(frozen=True)
+class BatchCallResult:
+    """批量执行里单条 kdocs-cli 命令的结果。
+
+    ``executed`` 表示该命令是否**真的开始执行**（原生层 meta 记录；超时被强杀时
+    按 out/err 文件是否存在推断）。``stdout``/``stderr`` 来自原生层保留的临时文件，
+    本模块读完即删除。``timed_out`` / ``error_code`` 描述该条自身的失败：
+    批量级故障（超时/运行时崩溃）只继承给「未执行或退出码未知」的条目，
+    已执行且有明确退出码的命令保留自己的分类结果。
+    """
+
+    index: int
+    executed: bool
+    exit_code: int = -1
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    error_code: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """命令确认执行成功：执行过、未超时、无错误码且退出码为 0。"""
+        return (
+            self.executed
+            and not self.timed_out
+            and self.error_code is None
+            and self.exit_code == 0
+        )
+
+
+def supports_batch() -> bool:
+    """原生层是否支持「一次进程跑一批」的批量执行。
+
+    只有 APK 内置模式（``YIKOU_APP_MODE=android``）且 Kotlin ``WpsRuntime`` 暴露
+    ``runBatchJson`` 时才为 True；旧版 APK、Chaquopy 未初始化或任何反射异常一律
+    返回 False，调用方可安全回退到逐条 :func:`run_cli`。
+    """
+    if not is_android():
+        return False
+    try:
+        runtime = _runtime_class()
+        return callable(getattr(runtime, "runBatchJson", None))
+    except Exception:  # noqa: BLE001 - 任何原生/反射异常都视为不支持
+        return False
+
+
+def _read_artifact(path: Any) -> str:
+    """读取原生层保留的 out/err 临时文件，读完删除（路径为空或删除失败都忽略）。
+
+    用 ``errors="replace"`` 兜底：CLI 输出理论上都是 UTF-8，但被强杀时可能截断，
+    不能因为半个字符让整批解析崩掉。删完顺手尝试移除空掉的 batch 临时目录，
+    原生侧只保证删 params/脚本/meta（目录要等 Python 读完 out/err 才能删）。
+    """
+    value = str(path or "").strip()
+    if not value:
+        return ""
+    file = Path(value)
+    try:
+        text = file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    try:
+        file.unlink()
+    except OSError:
+        pass
+    try:
+        file.parent.rmdir()
+    except OSError:
+        pass
+    return text
+
+
+def run_cli_batch(
+    calls: Sequence[Mapping[str, Any]],
+    *,
+    timeout_ms: int = 300_000,
+) -> list[BatchCallResult]:
+    """一次原生进程内顺序批量执行 kdocs-cli 命令。
+
+    ``calls`` 每项 ``{"args": [...], "params": dict | None}``，语义与逐条
+    :func:`run_cli` 相同；参数通过临时文件传给 CLI，token 不会出现在命令行。
+
+    **批量路径绝不自动重放**：原生层一条命令非零退出就停止后续命令，返回的每条
+    结果用 ``executed`` 区分「真的执行过」与「没轮到」，超时/崩溃时由调用方决定
+    降级或按不确定收尾。批量级失败（超时、运行时不可用）但原生层仍返回 results
+    时本函数不抛异常，错误码放在对应条目上；完全拿不到 results 才抛
+    :class:`AndroidRuntimeError`（与单条路径的调用方处理保持一致）。
+    """
+    payload: list[dict[str, Any]] = []
+    for call in calls:
+        args = [str(item) for item in (call.get("args") or [])]
+        params = call.get("params")
+        payload.append({"args": args, "params": params})
+    calls_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = _call("runBatchJson", calls_json, int(timeout_ms))
+    data = _as_mapping(raw)
+    if not data:
+        raise AndroidRuntimeError(
+            "Android 批量执行返回空数据", error_code="RUNTIME_UNAVAILABLE")
+
+    raw_results = data.get("results")
+    results_list = raw_results if isinstance(raw_results, list) else []
+    if data.get("ok") is False and not results_list:
+        raise AndroidRuntimeError(
+            str(data.get("message") or "Android 批量执行失败"),
+            error_code=str(data.get("errorCode") or "RUNTIME_CRASHED"),
+        )
+
+    batch_timed_out = bool(data.get("timedOut", False))
+    batch_error = str(data["errorCode"]) if data.get("errorCode") else None
+    by_index: dict[int, BatchCallResult] = {}
+    for item in results_list:
+        if not isinstance(item, Mapping):
+            continue
+        index = _as_int(item.get("index"))
+        exit_code = _as_int(item.get("exitCode"))
+        executed = bool(item.get("executed", False))
+        # 只有「没确认执行过 / 退出码未知」的条目才继承批量级超时与错误码。
+        uncertain = not executed or exit_code < 0
+        item_error = item.get("errorCode")
+        by_index[index] = BatchCallResult(
+            index=index,
+            executed=executed,
+            exit_code=exit_code,
+            stdout=_read_artifact(item.get("outFile")),
+            stderr=_read_artifact(item.get("errFile")),
+            timed_out=batch_timed_out and uncertain,
+            error_code=(str(item_error) if item_error else None)
+            or (batch_error if uncertain else None),
+        )
+
+    # 原生层保证 results 覆盖全部入参下标；这里仍兜底补齐，避免索引缺口传到上层。
+    return [
+        by_index.get(index)
+        or BatchCallResult(
+            index=index,
+            executed=False,
+            timed_out=batch_timed_out,
+            error_code=batch_error,
+        )
+        for index in range(len(payload))
+    ]
+
+
 def auth_status() -> bool:
     """读取授权状态。
 

@@ -74,10 +74,23 @@ def test_network_security_allows_only_local_http():
 def test_frozen_wpsruntime_json_interface_exists():
     runtime = _read(ANDROID / "app" / "src" / "main" / "java" / "com"
                     / "yikou" / "lightfood" / "WpsRuntime.kt")
-    for method in ("initialize", "runJson", "authStatusJson", "beginAuthorizeJson",
-                   "authorizationStateJson", "cancelAuthorizeJson", "diagnosticsJson",
-                   "openExternal"):
+    for method in ("initialize", "runJson", "runBatchJson", "authStatusJson",
+                   "beginAuthorizeJson", "authorizationStateJson",
+                   "cancelAuthorizeJson", "diagnosticsJson", "openExternal"):
         assert method in runtime, f"WpsRuntime 对外接口缺失：{method}"
+
+
+def test_android_batch_runtime_contract_exists():
+    """批量执行（一次 proot 进程跑 N 条命令）的原生纯函数与 Python 适配层回归锁。"""
+    internals = _read(ANDROID / "app" / "src" / "main" / "java" / "com"
+                      / "yikou" / "lightfood" / "WpsRuntimeInternals.kt")
+    for member in ("data class BatchEntry", "fun buildBatchScript",
+                   "fun buildBatchCommand", "const val SYSTEM_SHELL"):
+        assert member in internals, f"WpsRuntimeInternals 批量接口缺失：{member}"
+    adapter = _read(ROOT / "app" / "wps" / "android_runtime.py")
+    for member in ("def supports_batch", "class BatchCallResult",
+                   "def run_cli_batch", "runBatchJson"):
+        assert member in adapter, f"android_runtime 批量接口缺失：{member}"
 
 
 def test_python_adapter_and_xdgopen_shim_are_present():

@@ -146,6 +146,11 @@ class SheetPlan:
     format_rows: list[int] = field(default_factory=list)
     # 参考行的逐列底色 {1-based 列: "#AARRGGBB"}（build_plan 里一次性读好并缓存）
     format_fills: dict[int, str] = field(default_factory=dict)
+    # 批量预取模式：本表要读参考格式，但读取推迟到 build_plan 的后处理阶段，
+    # 以便把「多张表的格式读取」合并成一条进程（2026-12 上传提速）。
+    needs_format: bool = False
+    # 延后读格式时要用的 (row_to, remark_col)；needs_format 为假时无意义。
+    format_span: tuple[int, int] = ()
     # 新客户插入块（统一一块：插到第 4 行之前）；老客户行号已计入排序结果
     insert_blocks: list[InsertBlock] = field(default_factory=list)
     # 协作者通讯记号列（1-based）；0 = 没找到

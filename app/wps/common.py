@@ -385,6 +385,35 @@ def cli_call_count(cli: Any) -> int:
         return 0
 
 
+def cli_batch_enabled(cli: Any) -> bool:
+    """当前 CLI 是否真的支持「一条进程跑一批命令」。
+
+    **不能只用 ``getattr(cli, "read_grids_many", None)`` 判断**：测试替身/路由包装
+    常实现 ``__getattr__`` 兜底，任何属性名都会返回一个可调用对象，直接调用会变成
+    莫名其妙的参数错误（实测 ``TypeError: unhashable type: 'list'`` 把整张表打成
+    失败）。这里只认 ``batch_supported()`` 的真实返回，探测失败一律按「不支持」。
+    """
+    probe = getattr(cli, "batch_supported", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001 - 能力探测失败按不支持处理
+        return False
+
+
+def cli_process_count(cli: Any) -> int:
+    """尽力读取 ``proot + kdocs-cli`` 的**进程启动次数**（批量执行后远小于调用数）。
+
+    日志里同时报「调用次数 / 进程次数」，才能一眼看出慢在平台还是慢在起进程
+    （2026-12 批量执行）。测试替身没有该属性时返回 0。
+    """
+    try:
+        return int(getattr(cli, "process_count", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def column_name(column: int) -> str:
     """把 1-based 列号转成 Excel 列名（1 → ``A``，27 → ``AA``）。"""
     result = ""

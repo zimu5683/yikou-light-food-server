@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as _dt
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.wps.cli import KdocsCli
@@ -21,6 +22,8 @@ from app.wps.common import (
     HEADER_SERVED,
     HEADER_TOTAL,
     HEADER_TYPE,
+    MAX_READ_CELLS,
+    cli_batch_enabled,
     MAX_SORT_COL,
     SORT_FLAG_BLANK,
     SORT_FLAG_EXISTING,
@@ -283,12 +286,219 @@ def _slots_by_identity(group: Sequence[CloudOrder],
     return slots
 
 
+@dataclass
+class _SheetPrefetch:
+    """一张表的批量预取结果（build_plan 阶段一次性读好，逐表计算阶段直接用）。
+
+    ``grid_ready`` 区分「还没预取」（False，逐表阶段自己读）与「预取过但读不了」
+    （True + ``grid`` 为空 + ``infos`` 为空，逐表阶段会照原逻辑给警告/阻断）。
+    """
+
+    infos: list[dict[str, Any]] | None = None
+    grid: dict[tuple[int, int], Any] | None = None
+    grid_ready: bool = False
+    #: 预取到的 used range（0-based 闭区间），延后读格式要用
+    row_to: int = 0
+    col_to: int = 0
+
+
+def _grid_read_specs(file_id: str, worksheet_id: int, row_to: int, col_to: int,
+                     *, with_format: bool = False) -> list[dict[str, Any]]:
+    """把一次「整表读取」切成与 :func:`read_grid_chunked` 同口径的多块 spec。
+
+    单次请求有格数上限，宽表必须分块；批量预取时把这些块平铺进同一批命令。
+    """
+    if row_to < 0 or col_to < 0:
+        return []
+    width = col_to + 1
+    chunk = max(1, MAX_READ_CELLS // max(1, width))
+    specs: list[dict[str, Any]] = []
+    start = 0
+    while start <= row_to:
+        end = min(row_to, start + chunk - 1)
+        specs.append({
+            "file_id": file_id, "worksheet_id": int(worksheet_id),
+            "row_from": start, "row_to": end, "col_from": 0, "col_to": col_to,
+            "with_format": with_format,
+        })
+        start = end + 1
+    return specs
+
+
+def _prefetch_sheets(cli: KdocsCli,
+                     items: Sequence[tuple[str, Sequence[CloudOrder], Mapping[str, str]]]
+                     ) -> dict[str, _SheetPrefetch]:
+    """阶段一：批量读全部表的子表信息 + 整表内容（只读，不写任何东西）。
+
+    为什么值得这么拆：App 里每次云端往返都要新起一个 ``proot + kdocs-cli`` 进程
+    （约 1.5~2 秒）。7 张表的「查子表信息 + 读整表」原本是 14 次往返，拆成两个
+    批量后只要 2 次进程，省下的全是固定开销（2026-12 上传提速）。
+
+    任何一张表读失败都**不牵连**其它表：读不到的表在逐表阶段照原逻辑给出
+    「云端文件不可读/已拒绝写入」的警告或阻断。
+    """
+    file_ids: list[str] = []
+    for _sheet, _orders, conf in items:
+        fid = str(conf.get("file_id") or "").strip()
+        if fid and fid not in file_ids:
+            file_ids.append(fid)
+    prefetch: dict[str, _SheetPrefetch] = {fid: _SheetPrefetch() for fid in file_ids}
+    if not file_ids:
+        return prefetch
+
+    many_info = getattr(cli, "sheets_info_many", None)
+    infos_by_fid: dict[str, list[dict[str, Any]] | None] = {}
+    if many_info is None:
+        infos_by_fid = {fid: cli.sheets_info(fid) for fid in file_ids}
+    else:
+        try:
+            infos_by_fid = dict(many_info(file_ids))
+        except WpsCloudError:
+            # 批量读失败不阻断：逐条读一次（读操作幂等，失败会在逐表阶段如实报出）。
+            infos_by_fid = {fid: cli.sheets_info(fid) for fid in file_ids}
+
+    specs: list[dict[str, Any]] = []
+    spec_owner: list[tuple[str, int, int]] = []      # (file_id, worksheet_id, 块数)
+    for fid in file_ids:
+        infos = infos_by_fid.get(fid) or []
+        prefetch[fid].infos = infos
+        if not infos:
+            prefetch[fid].grid_ready = True          # 读不了：逐表阶段给「不可读」警告
+            prefetch[fid].grid = {}
+            continue
+        row_to, col_to, unreadable = scan_region(infos[0])
+        prefetch[fid].row_to, prefetch[fid].col_to = row_to, col_to
+        if unreadable:
+            # 读不全必须拒写：这里不读内容，逐表阶段按原逻辑给出阻断原因。
+            prefetch[fid].grid_ready = True
+            prefetch[fid].grid = {}
+            continue
+        worksheet_id = int(infos[0].get("sheetId") or 1)
+        chunk_specs = _grid_read_specs(fid, worksheet_id, row_to, col_to)
+        spec_owner.append((fid, worksheet_id, len(chunk_specs)))
+        specs.extend(chunk_specs)
+
+    if specs:
+        many_grids = getattr(cli, "read_grids_many", None)
+        if many_grids is not None and cli_batch_enabled(cli):
+            try:
+                grids = list(many_grids(specs))
+            except WpsCloudError:
+                grids = None
+        else:
+            grids = None
+        if grids is None:
+            # 没有批量能力（测试替身/旧运行时）：整表读取退回原来的一次性读取。
+            for fid, worksheet_id, _count in spec_owner:
+                row_to, col_to = prefetch[fid].row_to, prefetch[fid].col_to
+                prefetch[fid].grid = read_grid_chunked(
+                    cli, fid, worksheet_id, 0, row_to, 0, col_to)
+                prefetch[fid].grid_ready = True
+            return prefetch
+        cursor = 0
+        for fid, _worksheet_id, count in spec_owner:
+            merged: dict[tuple[int, int], Any] = {}
+            for part in grids[cursor:cursor + count]:
+                merged.update(part or {})
+            cursor += count
+            prefetch[fid].grid = merged
+            prefetch[fid].grid_ready = True
+    return prefetch
+
+
+def _apply_format_from_grid(plan: SheetPlan, fmt_grid: Mapping[Any, Any],
+                            name_col: int, remark_col: int) -> None:
+    """从带格式的网格里学出「参考行 + 逐列底色」，写入 plan。
+
+    只有真的新增行才读格式；底色取出现次数最多的那一档（排单表底色不统一：
+    实测东湖中餐 73 行白底、24 行绿底），样板取多数派里最靠近表尾的一行。
+    """
+    name_cells: dict[int, dict[str, str]] = {}
+    for (row, col), payload in (fmt_grid or {}).items():
+        if not isinstance(payload, dict):
+            continue
+        if col == name_col - 1 and str(payload.get("text", "")).strip():
+            name_cells[row + 1] = payload
+    candidates = sorted(name_cells)
+    plan.format_rows = list(reversed(candidates))
+    if not candidates:
+        return
+    from collections import Counter
+    counts = Counter(str(name_cells[row].get("fill") or "") for row in candidates)
+    dominant = counts.most_common(1)[0][0] if counts else ""
+    preferred = [row for row in candidates
+                 if str(name_cells[row].get("fill") or "") == dominant]
+    if preferred:
+        plan.format_rows = list(reversed(preferred))
+    sample = plan.format_rows[0]
+    fills: dict[int, str] = {}
+    for (row, col), payload in (fmt_grid or {}).items():
+        if row + 1 == sample and isinstance(payload, dict) and payload.get("fill"):
+            fills[col + 1] = str(payload["fill"])
+    plan.format_fills = fills
+
+
+def _read_deferred_formats(cli: KdocsCli, plans: Sequence[SheetPlan]) -> None:
+    """阶段三：把「延后读参考格式」的表合并成一批读回来（多表一条进程）。"""
+    pending = [plan for plan in plans if plan.needs_format]
+    if not pending:
+        return
+    specs: list[dict[str, Any]] = []
+    owners: list[tuple[SheetPlan, int]] = []
+    for plan in pending:
+        row_to, remark_col = plan.format_span
+        name_col = plan.columns.get("name") or 1
+        worksheet_id = int(plan.worksheet_id or 1)
+        chunk_specs = _grid_read_specs(
+            plan.file_id, worksheet_id, FIRST_DATA_ROW - 1, row_to,
+            with_format=True)
+        # 只取「姓名列 ~ 备注列」这一段：宽表整行读的负载大得多。
+        for spec in chunk_specs:
+            spec["col_from"] = name_col - 1
+            spec["col_to"] = remark_col - 1
+        owners.append((plan, len(chunk_specs)))
+        specs.extend(chunk_specs)
+    many_grids = getattr(cli, "read_grids_many", None)
+    grids: list[dict[tuple[int, int], Any]] | None = None
+    if many_grids is not None and cli_batch_enabled(cli):
+        try:
+            grids = list(many_grids(specs))
+        except WpsCloudError:
+            grids = None
+    if grids is None:
+        # 退回逐表读：与未做批量时的行为一致（读失败就跳过格式，不阻断写入）。
+        for plan, _count in owners:
+            row_to, remark_col = plan.format_span
+            name_col = plan.columns.get("name") or 1
+            try:
+                fmt_grid = read_grid_chunked(
+                    cli, plan.file_id, int(plan.worksheet_id or 1),
+                    FIRST_DATA_ROW - 1, row_to, name_col - 1, remark_col - 1,
+                    with_format=True)
+            except WpsCloudError:
+                fmt_grid = {}
+            _apply_format_from_grid(plan, fmt_grid, name_col, remark_col)
+            plan.needs_format = False
+        return
+    cursor = 0
+    for plan, count in owners:
+        merged: dict[tuple[int, int], Any] = {}
+        for part in grids[cursor:cursor + count]:
+            merged.update(part or {})
+        cursor += count
+        name_col = plan.columns.get("name") or 1
+        remark_col = plan.format_span[1]
+        _apply_format_from_grid(plan, merged, name_col, remark_col)
+        plan.needs_format = False
+
+
 def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder],
                       conf: Mapping[str, str], target: _dt.date,
                       run_date: _dt.date | None,
                       order_map: Mapping[str, Sequence[str]],
                       sort_enabled: bool,
-                      ledger: SyncLedger | None = None) -> SheetPlan:
+                      ledger: SyncLedger | None = None,
+                      prefetch: _SheetPrefetch | None = None) -> SheetPlan:
     """为**单个**子表生成写入计划（只读云端，不写任何东西）。
 
     本函数是把 ``build_plan`` 的循环体**原样搬出来**的，除下列两点外没有任何改动：
@@ -321,7 +531,11 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
         if previous:
             plan.previous_batch = (f"{previous['people']} 人"
                                    f"（{previous['synced_at'] or '时间未知'}）")
-    infos = cli.sheets_info(plan.file_id)
+    if prefetch is not None and prefetch.infos is not None:
+        # 批量预取阶段已经查过子表信息：这里直接用，不再单独起一个进程。
+        infos = prefetch.infos
+    else:
+        infos = cli.sheets_info(plan.file_id)
     if not infos:
         plan.warnings.append("云端文件不可读或不是在线表格")
         return plan
@@ -335,7 +549,11 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
         plan.blocked_reason = (unreadable + " 为避免把已有客户重复插成新行，已拒绝写入本表；"
                                "请先清理云端表尾的残留格式/内容，再重新预览。")
         return plan
-    grid = read_grid_chunked(cli, plan.file_id, worksheet_id, 0, row_to, 0, col_to)
+    if prefetch is not None and prefetch.grid_ready:
+        # 内容已在批量预取阶段读好（同一批进程里读的）；这里纯内存使用。
+        grid = prefetch.grid or {}
+    else:
+        grid = read_grid_chunked(cli, plan.file_id, worksheet_id, 0, row_to, 0, col_to)
     plan.append_row = max(plan.append_row, 0)
 
     header = {col: text for (row, col), text in grid.items() if row == HEADER_ROW - 1}
@@ -647,35 +865,24 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
     if new_count:
         name_col = plan.columns.get("name") or 1
         remark_col = plan.columns.get("remark") or name_col
-        try:
-            fmt_grid = read_grid_chunked(
-                cli, plan.file_id, worksheet_id,
-                FIRST_DATA_ROW - 1, row_to, name_col - 1, remark_col - 1,
-                with_format=True)
-        except WpsCloudError:
-            fmt_grid = {}
-        name_cells: dict[int, dict[str, str]] = {}
-        for (r, c), payload in (fmt_grid or {}).items():
-            if not isinstance(payload, dict):
-                continue
-            if c == name_col - 1 and str(payload.get("text", "")).strip():
-                name_cells[r + 1] = payload
-        candidates = sorted(name_cells)
-        plan.format_rows = list(reversed(candidates))
-        if candidates:
-            from collections import Counter
-            counts = Counter(str(name_cells[r].get("fill") or "") for r in candidates)
-            dominant = counts.most_common(1)[0][0] if counts else ""
-            preferred = [r for r in candidates
-                         if str(name_cells[r].get("fill") or "") == dominant]
-            if preferred:
-                plan.format_rows = list(reversed(preferred))
-            sample = plan.format_rows[0]
-            fills: dict[int, str] = {}
-            for (r, c), payload in (fmt_grid or {}).items():
-                if r + 1 == sample and isinstance(payload, dict) and payload.get("fill"):
-                    fills[c + 1] = str(payload["fill"])
-            plan.format_fills = fills
+        if prefetch is not None:
+            # 批量预取模式：连「读参考格式」也推迟到 build_plan 后处理阶段，
+            # 让多张表的格式读取合并成一条进程（2026-12 上传提速）。
+            plan.needs_format = True
+            plan.format_span = (row_to, remark_col)
+        else:
+            # 学格式：只有本次**真的要新增行**时才读（没有新行就没人要涂色）。
+            # 这类排单表的底色不统一（实测东湖中餐 73 行白底、24 行绿底）：
+            # 一次批量读"姓名列"（带格式）统计多数派底色，再取多数派里最靠近
+            # 表尾的一行当样板，把逐列底色缓存到 plan.format_fills。
+            try:
+                fmt_grid = read_grid_chunked(
+                    cli, plan.file_id, worksheet_id,
+                    FIRST_DATA_ROW - 1, row_to, name_col - 1, remark_col - 1,
+                    with_format=True)
+            except WpsCloudError:
+                fmt_grid = {}
+            _apply_format_from_grid(plan, fmt_grid, name_col, remark_col)
 
     # 有老数据时插到第 4 行之前（第 3 行是第一行数据，不动它）；
     # 空表直接写第 3 行起，不留空行。
@@ -827,12 +1034,26 @@ def build_plan(cli: KdocsCli, *, local_orders: Mapping[str, Sequence[CloudOrder]
             continue
         items.append((sheet, orders, conf))
 
+    # 阶段一/二：先把「查子表信息 + 读整表」合并成两条批量命令。
+    # 只有真正支持批量执行（APK 原生层）时才走预取；老 APK / 测试替身 / Termux
+    # 仍然按子表并发逐表读（原行为，往返可以重叠，绝不能退化成串行）。
+    # 被批次日期核对挡下的表一个请求都不发，因此不参与预取。
+    prefetch: dict[str, _SheetPrefetch] = {}
+    batch_ready = cli_batch_enabled(cli)
+    if len(items) > 1 and batch_ready:
+        prefetchable = [item for item in items
+                        if not _batch_date_check(item[1], target)[0]]
+        if prefetchable:
+            prefetch = _prefetch_sheets(cli, prefetchable)
+
     def _one(item: tuple[str, Sequence[CloudOrder], Mapping[str, str]]) -> SheetPlan:
         sheet, orders, conf = item
+        file_id = str(conf.get("file_id") or "").strip()
         return _build_sheet_plan(cli, sheet=sheet, orders=orders, conf=conf,
                                  target=target, run_date=run_date,
                                  order_map=order_map, sort_enabled=sort_enabled,
-                                 ledger=ledger)
+                                 ledger=ledger,
+                                 prefetch=prefetch.get(file_id) if prefetch else None)
 
     if len(items) <= 1:
         # 没有可重叠的往返，直接顺序执行，省掉线程池开销。
@@ -848,6 +1069,8 @@ def build_plan(cli: KdocsCli, *, local_orders: Mapping[str, Sequence[CloudOrder]
         for start in range(0, len(items), workers):
             batch = items[start:start + workers]
             plans.extend(pool.map(_one, batch))
+    # 阶段三：把「要读参考格式」的表合并成一批读回来（逐表计算阶段不发云端请求）。
+    _read_deferred_formats(cli, plans)
     return plans
 
 def summarize_plan(plans: Iterable[SheetPlan]) -> dict[str, int]:

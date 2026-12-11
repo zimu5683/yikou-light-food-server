@@ -36,12 +36,18 @@ def fake_runtime(monkeypatch, android):
         def __init__(self) -> None:
             self.calls: list[tuple] = []
             self.run_result: dict = {"exitCode": 0, "stdout": "", "stderr": ""}
+            self.batch_result: dict = {"ok": True, "errorCode": None, "message": "",
+                                       "timedOut": False, "results": []}
             self.auth = {"authenticated": False}
             self.states: list[dict] = []
 
         def runJson(self, args_json, params_json, timeout_ms):
             self.calls.append(("runJson", args_json, params_json, timeout_ms))
             return json.dumps(self.run_result, ensure_ascii=False)
+
+        def runBatchJson(self, calls_json, timeout_ms):
+            self.calls.append(("runBatchJson", calls_json, timeout_ms))
+            return json.dumps(self.batch_result, ensure_ascii=False)
 
         def authStatusJson(self):
             self.calls.append(("authStatusJson",))
@@ -126,6 +132,160 @@ def test_run_cli_reports_unavailable_runtime(monkeypatch, android):
     monkeypatch.setattr(android_runtime, "_runtime_class", broken)
     with pytest.raises(android_runtime.AndroidRuntimeError):
         android_runtime.run_cli(["version"])
+
+
+# ----------------------------------------------------------------------
+# 批量执行（一次原生进程跑一批命令）
+# ----------------------------------------------------------------------
+def test_supports_batch_false_outside_android_mode(monkeypatch):
+    monkeypatch.delenv(android_runtime.APP_MODE_ENV, raising=False)
+    assert not android_runtime.supports_batch()
+
+
+def test_supports_batch_false_when_native_method_missing(monkeypatch, android):
+    class OldRuntime:
+        def runJson(self, args_json, params_json, timeout_ms):  # pragma: no cover
+            return "{}"
+
+    monkeypatch.setattr(android_runtime, "_runtime_class", lambda: OldRuntime())
+    assert not android_runtime.supports_batch()
+
+
+def test_supports_batch_true_when_native_method_exists(fake_runtime):
+    assert android_runtime.supports_batch()
+
+
+def test_run_cli_batch_reads_artifacts_and_removes_them(fake_runtime, tmp_path):
+    batch_tmp = tmp_path / "batch-abc"
+    batch_tmp.mkdir()
+    out_file = batch_tmp / "out-0.txt"
+    err_file = batch_tmp / "err-0.txt"
+    out_file.write_text('{"code": 0, "data": {"ok": 1}}', encoding="utf-8")
+    err_file.write_text("warning: retry", encoding="utf-8")
+    fake_runtime.batch_result = {
+        "ok": True,
+        "errorCode": None,
+        "message": "",
+        "timedOut": False,
+        "results": [{
+            "index": 0,
+            "executed": True,
+            "exitCode": 0,
+            "outFile": str(out_file),
+            "errFile": str(err_file),
+            "errorCode": None,
+        }],
+    }
+    results = android_runtime.run_cli_batch(
+        [{"args": ["sheet", "get-range-data"], "params": {"file_id": "x"}}],
+        timeout_ms=9876)
+
+    assert len(results) == 1
+    assert results[0].ok
+    assert results[0].stdout == '{"code": 0, "data": {"ok": 1}}'
+    assert results[0].stderr == "warning: retry"
+    # 原生层保留的临时文件由 Python 读完即删；空掉的 batch 临时目录也顺手清掉。
+    assert not out_file.exists()
+    assert not err_file.exists()
+    assert not batch_tmp.exists()
+
+    method, calls_json, timeout_ms = fake_runtime.calls[-1]
+    assert method == "runBatchJson"
+    assert json.loads(calls_json) == [{
+        "args": ["sheet", "get-range-data"], "params": {"file_id": "x"}}]
+    assert timeout_ms == 9876
+    # token 绝不能被拼进批量入参（只能走 params 文件）。
+    assert not any("--token" in str(arg) for arg in json.loads(calls_json)[0]["args"])
+
+
+def test_run_cli_batch_fills_missing_indices_as_not_executed(fake_runtime, tmp_path):
+    out_file = tmp_path / "out-0.txt"
+    out_file.write_text("ok", encoding="utf-8")
+    fake_runtime.batch_result = {
+        "ok": True,
+        "errorCode": None,
+        "message": "",
+        "timedOut": False,
+        "results": [{
+            "index": 0,
+            "executed": True,
+            "exitCode": 0,
+            "outFile": str(out_file),
+            "errFile": "",
+        }],
+    }
+    results = android_runtime.run_cli_batch(
+        [{"args": ["a"]}, {"args": ["b"]}, {"args": ["c"], "params": {"k": 1}}])
+
+    assert [item.index for item in results] == [0, 1, 2]
+    assert results[0].ok
+    # 原生层没返回的条目补成未执行，退出码 -1，且不能算成功。
+    assert results[1].executed is False
+    assert results[1].exit_code == -1
+    assert not results[1].ok
+    assert results[2].executed is False
+
+
+def test_run_cli_batch_raises_batch_error_without_results(fake_runtime):
+    fake_runtime.batch_result = {"ok": False, "errorCode": "PROOT_MISSING",
+                                 "message": "缺少 proot", "results": []}
+    with pytest.raises(android_runtime.AndroidRuntimeError) as excinfo:
+        android_runtime.run_cli_batch([{"args": ["version"]}])
+    assert excinfo.value.error_code == "PROOT_MISSING"
+    assert "缺少 proot" in str(excinfo.value)
+
+
+def test_run_cli_batch_propagates_timeout_fields(fake_runtime):
+    fake_runtime.batch_result = {
+        "ok": False,
+        "errorCode": "TIMEOUT",
+        "message": "批量执行超时",
+        "timedOut": True,
+        "results": [
+            {"index": 0, "executed": True, "exitCode": -1, "outFile": "", "errFile": ""},
+            {"index": 1, "executed": False, "exitCode": -1, "outFile": "", "errFile": ""},
+        ],
+    }
+    results = android_runtime.run_cli_batch([{"args": ["a"]}, {"args": ["b"]}])
+
+    assert len(results) == 2
+    assert all(item.timed_out for item in results)
+    assert all(item.error_code == "TIMEOUT" for item in results)
+    assert not any(item.ok for item in results)
+    # 第 0 条已经开始执行（文件已创建）——上层必须按「部分执行/不确定」处理。
+    assert results[0].executed is True
+    assert results[1].executed is False
+
+
+def test_run_cli_batch_keeps_executed_entry_own_error_code(fake_runtime):
+    fake_runtime.batch_result = {
+        "ok": False,
+        "errorCode": "TIMEOUT",
+        "message": "批量执行超时",
+        "timedOut": True,
+        "results": [{
+            "index": 0,
+            "executed": True,
+            "exitCode": 2,
+            "outFile": "",
+            "errFile": "",
+            "errorCode": "DNS_FAILED",
+        }],
+    }
+    results = android_runtime.run_cli_batch([{"args": ["a"]}])
+
+    # 已执行且有自己分类的命令不被批量级 TIMEOUT 覆盖。
+    assert results[0].error_code == "DNS_FAILED"
+    assert results[0].timed_out is False
+    assert results[0].exit_code == 2
+    assert not results[0].ok
+
+
+def test_run_cli_batch_empty_calls_returns_empty_list(fake_runtime):
+    assert android_runtime.run_cli_batch([]) == []
+    method, calls_json, _timeout_ms = fake_runtime.calls[-1]
+    assert method == "runBatchJson"
+    assert json.loads(calls_json) == []
 
 
 def test_auth_status_reads_native_json(fake_runtime):

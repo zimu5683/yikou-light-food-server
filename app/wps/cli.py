@@ -28,6 +28,71 @@ from app.wps import android_runtime
 
 CLI_NAME = "kdocs-cli"
 
+#: 批量执行的整体超时上下限（毫秒）。单条命令按 60 秒预算，整批最多等 7 分钟：
+#: 手机上一次上传最多 3~4 分钟量级，再长就是真的卡住了，宁可报超时也不要挂死。
+_BATCH_TIMEOUT_PER_CALL_MS = 60_000
+_BATCH_TIMEOUT_MIN_MS = 60_000
+_BATCH_TIMEOUT_MAX_MS = 420_000
+
+
+class WpsBatchError(WpsCloudError):
+    """批量执行整体失败（至少有一条命令没能拿到可用结果）。
+
+    ``results`` 按入队顺序保留**已执行且解析成功**的结果，未执行/解析失败的
+    槽位为 ``None``；``retryable`` 为真表示一条命令都没真正执行过，调用方可以
+    安全地把这批命令逐条重跑（读操作尤其需要这条信息）。写了云的命令**绝不**
+    依据本异常自动重放。
+    """
+
+    def __init__(self, message: str, *, results: list[Any] | None = None,
+                 failed_index: int = -1, executed_count: int = 0,
+                 retryable: bool = False) -> None:
+        super().__init__(message)
+        self.results = list(results or [])
+        self.failed_index = int(failed_index)
+        self.executed_count = int(executed_count)
+        self.retryable = bool(retryable)
+
+
+class _CliBatch:
+    """一次批量执行的命令队列（上下文管理器）。
+
+    用法::
+
+        with cli.batch() as b:
+            b.call("sheet", "get-sheets-info", params={"file_id": fid})
+            results = b.flush()
+
+    只有真正支持批量（APK 原生层）时才合并成一个进程；其它运行环境在
+    ``flush()`` 里逐条走原来的单命令路径，行为与未引入批量前完全一致。
+    """
+
+    def __init__(self, cli: "KdocsCli") -> None:
+        self._cli = cli
+        self._calls: list[tuple[tuple[str, ...], Mapping[str, Any] | None]] = []
+
+    def call(self, *args: str, params: Mapping[str, Any] | None = None) -> None:
+        """入队一条命令（不立即执行）。"""
+        self._calls.append((tuple(str(item) for item in args), params))
+
+    def __len__(self) -> int:
+        return len(self._calls)
+
+    def flush(self) -> list[dict[str, Any]]:
+        """执行队列里的全部命令，返回按入队顺序排列的解析结果。"""
+        calls = self._calls
+        self._calls = []
+        return self._cli._run_batch(calls)  # noqa: SLF001 - 同模块协作
+
+    def __enter__(self) -> "_CliBatch":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        # 异常退出时丢弃未执行的队列：宁可少发请求，也不要悄悄在退出后补发。
+        if exc_type is not None:
+            self._calls = []
+        return False
+
 
 def find_cli(explicit: str | os.PathLike[str] | None = None) -> str:
     """按优先级查找 kdocs-cli：显式配置 → 打包内置 → 仓库 vendor → 程序同目录 → PATH。
@@ -140,6 +205,229 @@ class KdocsCli:
         #: 一次云同步 = 几十次调用 × App 每次新起 proot 进程的固定开销，
         #: 日志里报出来才能判断“慢”是调用次数还是平台本身变慢（2026-11-30）。
         self.call_count = 0
+        #: 真正启动过多少次 ``proot + kdocs-cli`` 进程。批量执行时一条进程能跑
+        #: 多条命令，这个数才是“慢在起进程”的直接证据（2026-12 批量执行）。
+        self.process_count = 0
+        #: 批量执行诊断日志回调（可空）；批量失败时用它把“已执行几条”写进日志。
+        self._batch_log: Any = None
+
+    # ---- 批量执行 ----
+
+    @staticmethod
+    def batch_supported() -> bool:
+        """当前运行环境是否支持「一条进程跑多条命令」。
+
+        只有 APK 内置模式（Kotlin ``WpsRuntime.runBatchJson``）支持；Termux /
+        桌面走 subprocess，起进程本来就便宜，保持逐条执行最省事、行为不变。
+        """
+        try:
+            return bool(android_runtime.is_android() and android_runtime.supports_batch())
+        except Exception:  # noqa: BLE001 - 能力探测失败一律按“不支持”处理
+            return False
+
+    def batch(self) -> _CliBatch:
+        """返回一个批量执行队列上下文（见 :class:`_CliBatch`）。"""
+        return _CliBatch(self)
+
+    def _run_batch(self, calls: list[tuple[tuple[str, ...], Mapping[str, Any] | None]]
+                   ) -> list[dict[str, Any]]:
+        """执行一批命令；支持批量时合并成一个进程，否则逐条执行。
+
+        失败语义：
+        * 一条都没真正执行（进程没起来/超时在第一条之前）→ ``retryable=True``，
+          调用方可以安全地把整批按读操作重跑；
+        * 执行到中间失败 → 已完成部分按解析结果返回，失败的槽位为 ``None``，
+          **绝不自动重放**已发出的命令。
+        """
+        if not calls:
+            return []
+        if len(calls) == 1 or not self.batch_supported():
+            return [self._run(*args, params=params) for args, params in calls]
+        self.process_count = int(getattr(self, "process_count", 0)) + 1
+        timeout_ms = max(_BATCH_TIMEOUT_MIN_MS,
+                         min(_BATCH_TIMEOUT_MAX_MS,
+                             len(calls) * _BATCH_TIMEOUT_PER_CALL_MS))
+        payload = [{"args": list(args), "params": params} for args, params in calls]
+        try:
+            raw_results = android_runtime.run_cli_batch(payload, timeout_ms=timeout_ms)
+        except android_runtime.AndroidRuntimeError as exc:
+            # 与单条路径同口径：原生层不可用/崩溃统一转成 WpsCloudError。
+            # 一条命令都没执行，因此整批可按读操作安全重跑。
+            raise WpsBatchError(f"批量执行不可用（{exc.error_code}）：{exc}",
+                                executed_count=0, retryable=True) from exc
+        by_index = {item.index: item for item in raw_results}
+        parsed: list[dict[str, Any] | None] = []
+        failed_index = -1
+        for index, (args, _params) in enumerate(calls):
+            item = by_index.get(index)
+            if item is None or not item.executed:
+                parsed.append(None)
+                if failed_index < 0:
+                    failed_index = index
+                continue
+            self.call_count = int(getattr(self, "call_count", 0)) + 1
+            try:
+                parsed.append(self._parse_cli_output(
+                    item.stdout, item.stderr, args,
+                    exit_code=item.exit_code, timed_out=item.timed_out,
+                    error_code=item.error_code))
+            except WpsCloudError:
+                parsed.append(None)
+                if failed_index < 0:
+                    failed_index = index
+        if failed_index >= 0:
+            executed = sum(1 for item in raw_results if item.executed)
+            retryable = executed == 0
+            if log := getattr(self, "_batch_log", None):
+                log(f"批量执行未全部成功（已执行 {executed}/{len(calls)} 条）；"
+                    + ("整批未执行，可按读操作重跑" if retryable
+                       else "已发出的命令不会自动重放"))
+            raise WpsBatchError(
+                f"批量执行失败（第 {failed_index + 1}/{len(calls)} 条未拿到结果；"
+                f"已执行 {executed} 条，其中 {sum(1 for p in parsed if p is not None)} "
+                "条解析成功）",
+                results=parsed, failed_index=failed_index,
+                executed_count=executed, retryable=retryable)
+        return [item or {} for item in parsed]
+
+    # ---- 批量读便捷方法（多张表 / 多个区域一次取） ----
+
+    def sheets_info_many(self, file_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+        """批量读多张表的子表信息；不支持批量时逐条执行。
+
+        返回 ``{file_id: sheetsInfo}``；某张表读不到时为 ``[]``（与 ``sheets_info``
+        语义一致，由调用方给出“不可读”警告）。
+        """
+        unique: list[str] = []
+        for fid in file_ids:
+            if fid not in unique:
+                unique.append(fid)
+        if len(unique) <= 1:
+            return {fid: self.sheets_info(fid) for fid in unique}
+        if not self.batch_supported():
+            return {fid: self.sheets_info(fid) for fid in unique}
+        try:
+            with self.batch() as batch:
+                for fid in unique:
+                    batch.call("sheet", "get-sheets-info", params={"file_id": fid})
+                results = batch.flush()
+        except WpsBatchError as exc:
+            # 读表是幂等的：整批一条都没执行时退回逐条读；部分执行时结果不可信，
+            # 如实报错让上层按“本表不可读”处理（宁可少写也不要拿错表写）。
+            if not exc.retryable:
+                raise
+            return {fid: self.sheets_info(fid) for fid in unique}
+        out: dict[str, list[dict[str, Any]]] = {}
+        for fid, data in zip(unique, results):
+            detail = data.get("detail") or {}
+            out[fid] = detail.get("sheetsInfo") or []
+        return out
+
+    def read_grids_many(
+        self,
+        specs: Sequence[dict[str, Any]],
+    ) -> list[dict[tuple[int, int], Any]]:
+        """批量读多个矩形区域（同库不同表也行）；不支持批量时逐条执行。
+
+        ``specs`` 每项：``{"file_id", "worksheet_id", "row_from", "row_to",
+        "col_from", "col_to", "with_format": bool}``。
+        """
+        def one(spec: dict[str, Any]) -> dict[tuple[int, int], Any]:
+            return self.read_grid(
+                spec["file_id"], int(spec["worksheet_id"]),
+                int(spec["row_from"]), int(spec["row_to"]),
+                int(spec["col_from"]), int(spec["col_to"]),
+                with_format=bool(spec.get("with_format")))
+
+        if len(specs) <= 1 or not self.batch_supported():
+            return [one(spec) for spec in specs]
+        try:
+            with self.batch() as batch:
+                for spec in specs:
+                    batch.call("sheet", "get-range-data", params={
+                        "file_id": spec["file_id"],
+                        "worksheet_id": int(spec["worksheet_id"]),
+                        "range": {
+                            "rowFrom": int(spec["row_from"]),
+                            "rowTo": int(spec["row_to"]),
+                            "colFrom": int(spec["col_from"]),
+                            "colTo": int(spec["col_to"]),
+                        }})
+                results = batch.flush()
+        except WpsBatchError as exc:
+            # 读区域同样幂等：只有「一条都没执行」才退回逐条；部分执行如实报错。
+            if not exc.retryable:
+                raise
+            return [one(spec) for spec in specs]
+        out = []
+        for spec, data in zip(specs, results):
+            out.append(self._grid_from_payload(data, with_format=bool(spec.get("with_format"))))
+        return out
+
+    def _grid_from_payload(self, data: dict[str, Any],
+                           *, with_format: bool) -> dict[tuple[int, int], Any]:
+        """把一次 ``get-range-data`` 的响应解析成网格（与 ``read_grid`` 同口径）。"""
+        if not isinstance(data, dict) or not isinstance(data.get("detail"), dict):
+            raise WpsCloudError(f"表格内容读取失败：{str(data)[:200]}")
+        cells = data["detail"].get("rangeData") or []
+        grid: dict[tuple[int, int], Any] = {}
+        for cell in cells:
+            if not isinstance(cell, dict):
+                continue
+            text = self._cell_text(cell)
+            if text == "":
+                continue
+            key = self._cell_origin(cell)
+            if with_format:
+                grid[key] = {"text": text,
+                             "fill": (cell.get("cell_background_color")
+                                      or cell.get("fill") or "")}
+                continue
+            grid[key] = text
+        return grid
+
+    def read_cell_formats_many(self, specs: Sequence[dict[str, Any]]
+                               ) -> list[dict[str, Any] | None]:
+        """批量读多个单元格的完整格式（1-based 行列）。
+
+        ``specs`` 每项：``{"file_id", "worksheet_id", "row", "col"}``。返回值与
+        ``read_cell_format`` 一致（空单元格为 ``None``）。用于 ``learn_row_format``
+        在没有缓存底色时逐列读格式——那是最容易把调用次数放大的一步。
+        """
+        def one(spec: dict[str, Any]) -> dict[str, Any] | None:
+            return self.read_cell_format(spec["file_id"], int(spec["worksheet_id"]),
+                                         int(spec["row"]), int(spec["col"]))
+
+        if len(specs) <= 1 or not self.batch_supported():
+            return [one(spec) for spec in specs]
+        try:
+            with self.batch() as batch:
+                for spec in specs:
+                    batch.call("sheet", "get-range-data", params={
+                        "file_id": spec["file_id"],
+                        "worksheet_id": int(spec["worksheet_id"]),
+                        "range": {
+                            "rowFrom": int(spec["row"]) - 1,
+                            "rowTo": int(spec["row"]) - 1,
+                            "colFrom": int(spec["col"]) - 1,
+                            "colTo": int(spec["col"]) - 1,
+                        }})
+                results = batch.flush()
+        except WpsBatchError as exc:
+            if not exc.retryable:
+                raise
+            return [one(spec) for spec in specs]
+        out: list[dict[str, Any] | None] = []
+        for data in results:
+            detail = data.get("detail") if isinstance(data, dict) else None
+            cells = (detail or {}).get("rangeData") or []
+            picked = None
+            for cell in cells:
+                if isinstance(cell, dict) and self._cell_text(cell):
+                    picked = cell
+                    break
+            out.append(picked)
+        return out
 
     # ---- 底层 ----
 
@@ -165,7 +453,8 @@ class KdocsCli:
         raise last_error
 
     def _run_once(self, *args: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        self.call_count += 1
+        self.call_count = int(getattr(self, "call_count", 0)) + 1
+        self.process_count = int(getattr(self, "process_count", 0)) + 1
         # APK 内置模式：命令行、proot、DNS/CA、保留 token 都由 Kotlin 处理。
         if android_runtime.is_android():
             try:
