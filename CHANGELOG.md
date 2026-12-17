@@ -3,6 +3,40 @@
 只记录**已发布**的版本；开发过程资料见 `design/archive/`（历史，含逐轮迭代日志），
 当前手册与规则见 `README.md` 与 `docs/`。
 
+## 3.6.32
+
+修复 **WPS 云文档「确认上传后界面锁在确认弹窗里」**：手机端点击确认后，弹窗一直停在
+「提交中…」，既关不掉也看不到日志，只能干等上传结束。现在与订单处理 / 闪时送一致：
+确认后立即关闭确认弹窗并展开运行日志，上传过程与结果实时可见。
+
+### 修复
+
+- `frontend/src/components/CloudForm.tsx`：`wps_upload` 是同步阻塞接口（最长几分钟），
+  确认后先关闭确认弹窗并展开日志，再等待上传结果；上传完成后的结果卡片、统计口径、
+  「重新预览」等原有语义不变；
+- `frontend/src/components/ReuploadPanel.tsx`：「确认补传」同样在确认后立即关闭弹窗并展开
+  日志，避免同类锁死；
+- `frontend/src/components/TaskPanel.tsx` / `frontend/src/App.tsx`：仅手机布局把日志开合
+  状态传入云文档表单（平板/桌面仍是日志常驻分栏）；
+- `frontend/scripts/browser-interaction-check.mjs`：新增回归断言——上传请求仍在途时确认
+  弹窗已关闭、日志面板已展开并可交互；上传结束后可从日志退回且结果卡片正常可见。
+  既有上传流程在断言前等待上传结束并收起日志，避免后续断言撞上在途请求；
+- `frontend/README.md`：补充「确认上传 / 确认补传」自动展开日志的触发点说明。
+
+### 验证（本机）
+
+- 前端 `pnpm test`（232 passed）、`pnpm lint`、`pnpm check:anchors`（19/19）、
+  `pnpm build` 通过；
+- 后端相关回归（架构边界、前端契约、WPS 上传安全）与文档引用门禁通过；
+- 浏览器交互门禁（本机 Playwright 缓存的 headless Chromium）全量通过，含新增的
+  「确认上传后不再锁在确认弹窗」「日志面板真实可见可交互」「可从日志退回且结果卡片正常可见」
+  三条断言。
+
+### 发布
+
+- 版本号 `3.6.31 → 3.6.32`（`app/__init__.py` 与 `android/version.properties` 同步，
+  `versionCode 3063200`）。
+
 ## 3.6.31
 
 两个需求：**地址记忆**（识别不出的地址填一次就记住，同一人 + 相同存柜方式 + 相同地址
