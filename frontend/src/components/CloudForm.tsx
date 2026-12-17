@@ -59,6 +59,7 @@ import {
 import { classifyRequestError } from '@/lib/requestError'
 import { splitAddressLines } from '@/lib/format'
 import { saveStateView } from '@/lib/saveState'
+import type { LogReveal } from '@/lib/useLogReveal'
 import { ReuploadPanel } from '@/components/ReuploadPanel'
 import { cn } from '@/lib/utils'
 
@@ -107,7 +108,7 @@ function CloudFlowStrip({ steps }: { steps: FlowSteps }) {
   return <FlowStrip steps={steps} label="云同步流程" />
 }
 
-export function CloudForm() {
+export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
   const {
     config, hasValidToken, authError, operationActive, reconnect,
   } = useApp()
@@ -362,6 +363,10 @@ export function CloudForm() {
     // 把"已经成功"的结果卡片覆盖成"被拒绝（未写入）"。
     const token = uploadGateRef.current.begin()
     if (token === null) return
+    // wps_upload 是同步阻塞接口（长则几分钟）：确认后立刻收起确认弹窗并展开日志，
+    // 不把界面锁在 busy 的确认弹窗上。与订单/闪时送任务启动后切到日志的行为一致。
+    setConfirmOpen(false)
+    logReveal?.openFrom(null)
     setBusy('upload')
     setMessage(null)
     setUploadResult(null)
@@ -686,7 +691,7 @@ export function CloudForm() {
         )}
 
         {enabled && status?.cli_found && status?.authenticated && (
-          <ReuploadPanel disabled={busy !== ''} />
+          <ReuploadPanel disabled={busy !== ''} logReveal={logReveal} />
         )}
 
         {copyCheck && <CopyCheckCard check={copyCheck} />}

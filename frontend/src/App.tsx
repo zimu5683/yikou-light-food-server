@@ -181,7 +181,7 @@ export default function App() {
           </div>
           <main className="flex min-h-0 flex-1 flex-col">
             <div className="flex min-h-0 flex-1">
-              <TaskPanel />
+              <TaskPanel logReveal={reveal} />
             </div>
           </main>
           <LogConsole layout="phone" reveal={reveal} />

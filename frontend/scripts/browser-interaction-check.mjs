@@ -991,6 +991,16 @@ const logSheetProbeJs = `(() => {
   }
 })()`
 
+const phoneLogOpenJs = `(() => {
+  const sheet = document.getElementById('phone-log-sheet')
+  return Boolean(sheet) && !sheet.hasAttribute('inert')
+})()`
+
+const phoneLogClosedJs = `(() => {
+  const sheet = document.getElementById('phone-log-sheet')
+  return Boolean(sheet) && sheet.hasAttribute('inert')
+})()`
+
 /**
  * 日志正文的真实渲染面：逐行的折叠/展开/命中状态。
  *
@@ -2018,6 +2028,28 @@ async function main() {
       await new Promise((r) => setTimeout(r, 250))
     }
 
+    /** 收起手机端全屏日志；没展开时是空操作。 */
+    async function closePhoneLogSheet() {
+      if (!(await cdp.eval(phoneLogOpenJs))) return
+      assert.ok(await cdp.eval(logFabClickJs), '找不到日志开合按钮')
+      assert.ok(await cdp.waitFor(phoneLogClosedJs, 3000), '日志面板未收起')
+      await new Promise((r) => setTimeout(r, 120))
+    }
+
+    /** 等上传请求真正结束、界面退出「上传中…」，避免后续断言撞上在途请求。 */
+    async function waitUploadSettled() {
+      assert.ok(await waitForMock(() => mock.wpsUploadActive === 0, 10_000), '上传请求未结束')
+      const settled = await cdp.waitFor(`(() => {
+        const nodes = [...document.querySelectorAll('button.btn-serif-primary')].filter((el) => {
+          const r = el.getBoundingClientRect(); const s = getComputedStyle(el)
+          return r.width > 0 && r.height > 0 && s.visibility !== 'hidden'
+        })
+        return nodes.length === 1 && !(nodes[0].textContent || '').includes('上传中')
+      })()`, 5000)
+      assert.ok(settled, '上传结束后主按钮仍停在「上传中」')
+      await new Promise((r) => setTimeout(r, 200))
+    }
+
     /** 等底部唯一可见主按钮（隐藏页签的主按钮也在 DOM 里，必须按可见性过滤）文案命中。 */
     async function waitForPrimaryDockLabel(text, timeout = 5000) {
       const start = Date.now()
@@ -2040,6 +2072,7 @@ async function main() {
       assert.ok(await cdp.waitFor(`document.body.innerText.includes('确认上传云文档')`), '确认弹窗未打开')
       assert.ok(await cdp.eval(clickDialogCheckboxJs), '无法勾选明确确认句')
       await new Promise((r) => setTimeout(r, 150))
+      const uploadCallsBefore = mock.wpsUploadCalls
       if (options.burst) {
         const burst = await cdp.eval(burstDialogButtonJs('确认上传', options.burst))
         assert.ok(burst?.ok, `找不到弹窗内的确认上传按钮：${JSON.stringify(burst)}`)
@@ -2047,7 +2080,13 @@ async function main() {
         assert.ok((await cdp.eval(clickDialogButtonJs('确认上传')))?.ok, '找不到弹窗内的确认上传按钮')
       }
       await cdp.waitFor(`document.body.innerText.includes('确认上传云文档') === false`, 6000)
-      await new Promise((r) => setTimeout(r, 400))
+      assert.ok(await waitForMock(() => mock.wpsUploadCalls > uploadCallsBefore, 6000), '上传请求未发出')
+      // 确认上传后应立刻跳到日志（与订单处理一致），而不是留在确认弹窗里；
+      // 上传结束后再收起日志，后续断言仍在云同步页签上核对结果卡片。
+      assert.ok(await cdp.waitFor(phoneLogOpenJs, 3000), '确认上传后日志面板未自动展开')
+      await waitUploadSettled()
+      await closePhoneLogSheet()
+      await new Promise((r) => setTimeout(r, 250))
     }
 
     mock.operationStatus = null
@@ -2175,13 +2214,82 @@ async function main() {
     assert.ok((await cdp.eval(clickDialogButtonJs('确认上传')))?.ok, '找不到弹窗内的确认上传按钮')
     assert.ok(await waitForMock(() => mock.wpsUploadPayloads.length >= 1, 6000), '重新预览后的上传请求未发出')
     await cdp.waitFor("document.body.innerText.includes('确认上传云文档') === false", 6000)
-    await new Promise((r) => setTimeout(r, 400))
+    assert.ok(await cdp.waitFor(phoneLogOpenJs, 3000), '确认上传后日志面板未自动展开')
+    await waitUploadSettled()
+    await closePhoneLogSheet()
+    await new Promise((r) => setTimeout(r, 250))
     const uploadedPreviewId = mock.wpsUploadPayloads[mock.wpsUploadPayloads.length - 1]
     record(
       '5b 再次上传用的是最新一次预览的 preview_id（旧令牌未被复用）',
       uploadedPreviewId === latestPreviewId && uploadedPreviewId !== firstPreviewId,
       JSON.stringify({ uploadedPreviewId, firstPreviewId, latestPreviewId, payloads: mock.wpsUploadPayloads }),
     )
+
+    // 用户报障（2026-12-17）：确认上传后界面锁在确认弹窗动不了，不能像订单处理那样
+    // 自动进入日志。用带延迟的 mock 上传在「请求仍在途」时断言：确认弹窗已经关闭、
+    // 日志面板已经展开；上传结束后收起日志仍能看到结果卡片。
+    enterScenario('5b 确认上传后立即进入日志')
+    mock.wpsPreview = syntheticPreview()
+    mock.wpsUpload = {
+      ok: true, status: 'success', code: '', reason: '', next_action: '',
+      operation_id: 'op-mock-log-jump',
+      planned_summary: { kind: 'plan', rows: { to_update: 1, to_append: 0, unchanged: 0, skipped: 0, warned: 0 } },
+      execution_summary: {
+        kind: 'execution', status: 'success', executed: true, counts_source: 'apply_plan',
+        sheets: { total: 1, verified: 1, noop: 0, failed: 0, uncertain: 0, skipped: 0, blocked: 0, other: 0 },
+        rows: { verified: 1, failed: 0, uncertain: 0, skipped: 0, planned: 1 },
+        rows_unknown: false, proven_no_write: false, written_sheets: 1, failed_sheets: 0,
+      },
+    }
+    mock.wpsUploadDelay = 2500
+    mock.wpsUploadActive = 0
+    const inFlightCallsBefore = mock.wpsUploadCalls
+    await ensureCloudTab()
+    assert.ok(await cdp.eval(clickButtonJs('生成只读预览')) || await cdp.eval(clickButtonJs('重新预览')), '找不到生成只读预览按钮')
+    assert.ok(await cdp.waitFor(`document.body.innerText.includes('结构化预览')`), '结构化预览未渲染')
+    assert.ok(await cdp.eval(clickButtonJs('确认上传')), '找不到确认上传按钮')
+    assert.ok(await cdp.waitFor(`document.body.innerText.includes('确认上传云文档')`), '确认弹窗未打开')
+    assert.ok(await cdp.eval(clickDialogCheckboxJs), '无法勾选明确确认句')
+    await new Promise((r) => setTimeout(r, 150))
+    assert.ok((await cdp.eval(clickDialogButtonJs('确认上传')))?.ok, '找不到弹窗内的确认上传按钮')
+    const dialogClosedQuickly = await cdp.waitFor(
+      `document.body.innerText.includes('确认上传云文档') === false`, 1500,
+    )
+    const logOpenedQuickly = await cdp.waitFor(phoneLogOpenJs, 1500)
+    const uploadStarted = await waitForMock(() => mock.wpsUploadActive === 1, 1000)
+    const inFlightProbe = {
+      dialogClosedQuickly,
+      logOpenedQuickly,
+      uploadStarted,
+      uploadActive: mock.wpsUploadActive,
+      uploadCallsDelta: mock.wpsUploadCalls - inFlightCallsBefore,
+    }
+    record(
+      '确认上传后不再锁在确认弹窗：上传未结束时弹窗已关闭并自动展开日志',
+      dialogClosedQuickly && logOpenedQuickly && uploadStarted
+        && inFlightProbe.uploadActive === 1 && inFlightProbe.uploadCallsDelta === 1,
+      JSON.stringify(inFlightProbe),
+    )
+    // 展开水波动画 480ms：等面板落到可交互终态再核验（此时上传仍未结束）。
+    await new Promise((r) => setTimeout(r, 650))
+    const inFlightSheet = await cdp.eval(logSheetProbeJs)
+    record(
+      '确认上传后自动展开的日志面板真实可见可交互',
+      inFlightSheet?.visibility === 'visible' && inFlightSheet?.coversCenter === true
+        && inFlightSheet?.inert === false && inFlightSheet?.ariaHidden === 'false',
+      JSON.stringify(inFlightSheet),
+    )
+    await waitUploadSettled()
+    await closePhoneLogSheet()
+    const resultAfterLogClose = await cdp.waitFor(
+      `document.querySelector('[data-wps-result="upload"]')?.dataset.resultComplete === 'true'`, 3000,
+    )
+    record(
+      '确认上传可从日志退回，上传结果卡片正常可见',
+      resultAfterLogClose === true,
+      JSON.stringify(await cdp.eval(resultAttrsJs)),
+    )
+    mock.wpsUploadDelay = 0
 
     // W6-A：uncertain 不得出现任何“已完成”暗示
     await runUploadFlow({

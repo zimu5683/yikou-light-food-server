@@ -61,10 +61,11 @@ import {
   type SssSubmissionSummary,
 } from '@/lib/sssSubmission'
 import { cn } from '@/lib/utils'
+import type { LogReveal } from '@/lib/useLogReveal'
 
 const TAB_ORDER: TaskMode[] = ['order', 'cloud', 'sss']
 
-export function TaskPanel() {
+export function TaskPanel({ logReveal }: { logReveal?: LogReveal }) {
   const { mode, setMode, config, operationView } = useApp()
   const formKey = config ? 'ready' : 'loading'
 
@@ -146,7 +147,7 @@ export function TaskPanel() {
         className="min-h-0 flex-1 flex-col data-[hidden=false]:flex"
         data-hidden={mode !== 'cloud'}
       >
-        <CloudForm key={formKey} />
+        <CloudForm key={formKey} logReveal={logReveal} />
       </div>
       <div
         id="task-panel-sss"

@@ -38,6 +38,7 @@ import {
   reuploadWriteStatusText,
 } from '@/lib/reupload'
 import { SingleFlightGate } from '@/lib/singleFlight'
+import type { LogReveal } from '@/lib/useLogReveal'
 import { cn } from '@/lib/utils'
 
 type Tone = 'info' | 'success' | 'warning' | 'danger' | 'neutral'
@@ -47,7 +48,7 @@ interface PanelMessage {
   text: string
 }
 
-export function ReuploadPanel({ disabled = false }: { disabled?: boolean }) {
+export function ReuploadPanel({ disabled = false, logReveal }: { disabled?: boolean; logReveal?: LogReveal }) {
   const { operationActive } = useApp()
   const [phase, setPhase] = useState<'idle' | 'checking' | 'checked' | 'uploading' | 'done'>('idle')
   const [check, setCheck] = useState<WpsReuploadCheckResult | null>(null)
@@ -133,6 +134,9 @@ export function ReuploadPanel({ disabled = false }: { disabled?: boolean }) {
     if (!checkId) return
     const token = uploadGate.current.begin()
     if (token === null) return
+    // 补传同样是同步阻塞接口：确认后立刻关闭弹窗并展开日志，避免界面锁在确认弹窗。
+    setConfirmOpen(false)
+    logReveal?.openFrom(null)
     setPhase('uploading')
     setMessage(null)
     try {
