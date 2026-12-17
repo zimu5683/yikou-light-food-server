@@ -35,7 +35,16 @@
 ### 发布
 
 - 版本号 `3.6.31 → 3.6.32`（`app/__init__.py` 与 `android/version.properties` 同步，
-  `versionCode 3063200`）。
+  `versionCode 3063200`）；提交 `b2ffc1f`（fix 确认上传后进入日志）、`d0db279`（CLAUDE.md）、
+  `cedac6c`（版本 + CHANGELOG），标签 `v3.6.32` 指向 `cedac6c`；
+- `Tests`（main，run 50039086160）、`Android APK`（main，run 50039086224）、
+  `Android APK`（tag v3.6.32，run 50039117339）全部 success；Release 发布 job 同为 success；
+- Release `v3.6.32` 非草稿、非预发布（创建 2026-12-17T11:10:14Z / 发布 11:19:09Z），产物
+  `yikou-light-food-3.6.32-arm64.apk`（19,987,121 字节）与对应 `.apk.sha256`（124 字节）
+  均已上传；
+- 从 Release 实下载复核：APK **19,987,121 字节**，`sha256` 为
+  `6a71ed2b4b5aa5aeb21e905cfaecbd2921acc92d65ad7ff9db59bc4a5fb3cbe4`，与附件 `.apk.sha256`
+  及 GitHub 资产 digest 逐字一致。
 
 ## 3.6.31
 
