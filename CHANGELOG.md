@@ -3,6 +3,79 @@
 只记录**已发布**的版本；开发过程资料见 `design/archive/`（历史，含逐轮迭代日志），
 当前手册与规则见 `README.md` 与 `docs/`。
 
+## 3.6.33
+
+两个 WPS 云同步调整：**上传表格对应关系**（固定 8 个本地子表逐行搜索并选择云端表格，
+取代测试模式/测试副本）与 **缺少目标日期列时仍补齐资料**（只补资料、不写日期 1）。
+「闪时送下单」的云端名单读取共用同一份映射，并在读取前校验云端表格名称未变。
+
+### 新增：上传表格对应关系
+
+背景：旧配置把正式表 `file_id` 写死在配置里，协作者重建当月表或改名后只能手改配置，
+界面也无法搜索云端文件；测试模式/测试副本的切换又容易让人写错目标。
+
+- `app/core/config.py`：`wps_tables` 条目改为 `{name, file_id, drive_id?}` 并固定只接受
+  8 个本地子表（东湖/衣锦/医学院 × 中餐/晚餐、杭电 × 午餐/晚餐），出厂映射补齐云端表格
+  名称；显式清空某子表不再被出厂默认补回，旧配置仅缺名称且 `file_id` 等于出厂默认时
+  补回默认名称，自定义 ID 缺名称则要求重新选择；
+- `app/api/bridge.py`：新增只读桥接 `wps_search_tables(keyword)`（带统一操作互斥占位，
+  空关键词直接拒绝），返回去重后的 `WpsSearchItem` 列表；`wps_status` 返回 `name` /
+  `drive_id` / `mapping_error` 并移除 `test_mode` / `writing_test_copies` /
+  `production_tables` 等测试模式字段；移除 `restore_wps_production_tables` 与
+  `wps_check_copies`；
+- `app/wps/cli.py`：`effective_tables` 校验固定 8 子表、名称+ID 完整且不同本地子表不
+  指向同一云文档；新增 `search_files` / `file_info` / `file_info_many`（`drive
+  search-files`、`drive get-file-info`，支持批量时一次批量进程取回全部文件信息）、
+  `search_result_items` 与 `verify_effective_tables`（按 `file_id` 核对云端当前名称仍与
+  保存名称一致，改名、删除、读不到或 `file_id` 变化一律拒绝并提示重新搜索选择）；
+- 预览、上传、补传与「闪时送下单」云端名单读取（`app/ordering/roster.py`）在访问云端前
+  都走同一映射与名称校验，不会拿旧 ID 猜表或悄悄换表；
+- `frontend/src/components/CloudForm.tsx` / `frontend/src/lib/bridge.ts`：新增「上传表格
+  对应关系」卡片，逐子表搜索、选择、清除；旧配置只有 ID 时显示「待重新选择」；
+  移除「测试模式」开关、「重新核对副本一致性」与副本一致性卡片；
+  `frontend/src/components/TitleBar.tsx` 云同步状态改为「写入云端表格」；
+- `app/main.py` 的 `--wps-check` / `--sss-import-check` 自检输出同步新映射字段。
+
+### 新增：缺少目标日期列时仍补齐资料
+
+- `app/core/config.py`：新增 `wps_missing_date_fill_tables`（默认 8 张子表全选，
+  显式空列表 = 关闭），`save_wps_config` 白名单更新并落盘；
+- `app/wps/planner.py` / `app/wps/models.py` / `app/wps/executor.py`：云端没有目标日期列
+  且该表被勾选时，仍补齐/新增姓名、地址、电话、类型、餐种、总餐次与公式（已出餐/剩余餐
+  按其它日期列生成），但**不写日期 1、不新建日期列**；日期区间没有任何日期列时跳过公式
+  并警告；上传前复核若发现目标日期列已出现则拒绝写入并要求重新预览；上传成功后账本照常
+  记录，重复上传不重复加餐；未勾选的表保持旧行为（只提示、不写入）；
+- `app/api/bridge.py` / `app/api/preview.py`：预览与上传结果返回 `target_missing` 与
+  结构化 `missing_date_fill`（涉及子表、行数、写入行数与说明文案），逐表/逐行文字也标明
+  「不写日期 1」；
+- `app/wps/recovery.py` / `app/wps/rebuild.py` / `app/wps/reupload.py`：意图日志、文件
+  核对、补传指纹与账本重建识别 `target_missing`；重建在没有目标日期列时按已入账处理
+  （`cloud_target_date_absent`，宁漏勿重）；
+- `frontend/src/components/CloudForm.tsx`：高级设置新增「缺少目标日期列时仍补齐资料」逐表
+  复选框，预览/确认弹窗/结果卡片展示说明；`ReuploadPanel` 去掉测试模式文案。
+
+### 测试与文档
+
+- 新增 `tests/test_wps_missing_date_fill.py`，覆盖补齐语义、默认/关闭配置、Bridge 预览与
+  上传说明、日志恢复分类与账本重建；更新桥接 API 面、配置归一化、前端契约、SSS 导入、
+  WPS 预览/上传/补传/恢复等回归；移除 `wps_check_copies` 旧测试；
+- 更新 `README.md`、`docs/WPS-SYNC-RULES.md`、`docs/BRIDGE-WPS-CONTRACT-R6.md`、
+  `design/SSS-云端名单导入.md` 与浏览器交互门禁脚本。
+
+### 验证（本机）
+
+- 后端 `python -m pytest -q`：1740 passed；`ruff check app tests scripts`、
+  `compileall -q app tests scripts`、`scripts/check_workspace_hygiene.py --working-tree`
+  通过；
+- 前端 `pnpm test`（232 passed）、`pnpm lint`、`pnpm check:anchors`（19/19）、
+  `pnpm build` 通过；
+- 浏览器交互门禁（本机 Playwright 缓存的 headless Chromium）：260 PASS / 0 FAIL。
+
+### 发布
+
+- 版本号 `3.6.32 → 3.6.33`（`app/__init__.py` 与 `android/version.properties` 同步，
+  `versionCode 3063300`）。
+
 ## 3.6.32
 
 修复 **WPS 云文档「确认上传后界面锁在确认弹窗里」**：手机端点击确认后，弹窗一直停在
