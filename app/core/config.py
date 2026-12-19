@@ -26,8 +26,7 @@ DEFAULTS_REVISION = 5
 #: v0 → v1：下单并发 4 → 8、读取超时 20 → 30 秒。
 #: v1 → v2：下单并发 8 → 4（读取超时 30 秒不变）。
 #: v2 → v3：下单并发 4 → 1（默认串行；读取超时 30 秒不变）。
-#: v3 → v4：下单并发 1 → 4，提交节流 2.5 秒 → 0（关闭节流），回到提速取向；
-#: 同时把 `wps_test_mode` 的出厂值 True → False（见下方 `_V3_DEFAULT_WPS_TEST_MODE`）。
+#: v3 → v4：下单并发 1 → 4，提交节流 2.5 秒 → 0（关闭节流），回到提速取向。
 #: v4 → v5：杭电取餐点地址顺序「北门、东1门」→「北门、东门、西区」（后台 2026-11
 #: 起地址规则改成三个取餐点，见 `DEFAULT_ADDRESS_ORDER`）。
 #: 并发依据：平台的建单路径存在偶发内部异常（`IndexOutOfBoundsException` 等），
@@ -50,33 +49,33 @@ _SSS_MAX_WORKERS_CEILING = 20
 _DEFAULT_SSS_SUBMIT_MIN_INTERVAL_S = 0.0
 _V3_DEFAULT_SSS_SUBMIT_MIN_INTERVAL_S = 2.5
 _SSS_SUBMIT_MIN_INTERVAL_CEILING_S = 60.0
-#: WPS 测试模式出厂值。v3 及以前是 True（必须显式配置本轮新建副本）；v4 起 False。
-#: 理由：`wps_test_tables` 出厂为空，而测试模式下一张副本都指不出来时
-#: （``app/wps/cli.py``）上传会直接抛「未配置新的测试副本，拒绝写入」——也就是
-#: 出厂状态下云同步根本走不通。翻成 False 后出厂即写正式表；需要测试副本时在界面上
-#: 打开测试模式并填上副本 ID 即可，测试模式本身的分支保留不变。
-_V3_DEFAULT_WPS_TEST_MODE = True
-_DEFAULT_WPS_TEST_MODE = False
+#: 本地排单工作簿里固定参与云同步的 8 个子表（顺序即界面展示顺序）。
+WPS_LOCAL_SHEETS = (
+    "东湖中餐", "衣锦中餐", "医学院中餐", "杭电午餐",
+    "东湖晚餐", "衣锦晚餐", "医学院晚餐", "杭电晚餐",
+)
 
-# 本地排单子表 -> 云端排单表（WPS 云文档 file_id）。
+# 本地排单子表 -> 云端排单表（{name: 云端文件名, file_id: 云文档 ID}）。
 # 表名映射来自用户确认：本地「衣锦」= 云端「校门口」（云端表标题写的是「衣锦汇总」）。
-# 允许修改：协作者重建当月表后 file_id 会变，可在界面上更新。
-DEFAULT_WPS_PRODUCTION_TABLES: Dict[str, Dict[str, str]] = {
-    "东湖中餐": {"file_id": "fr2FrpFVMrM8poHaSHFK1xAsmSSBMspye"},
-    "衣锦中餐": {"file_id": "amqzgcXVMrMWopCdyxkJrxnqzcQ8UbaJG"},
-    "医学院中餐": {"file_id": "qvuPzdurK1MyKwL2weiZ1xF8RzdijFdaJ"},
+# 允许用户在「云文档同步」页签里按名称搜索并重新选择；未配置的子表不上传。
+DEFAULT_WPS_TABLES: Dict[str, Dict[str, str]] = {
+    "东湖中餐": {"name": "东湖午餐9月.xlsx",
+                 "file_id": "fr2FrpFVMrM8poHaSHFK1xAsmSSBMspye"},
+    "衣锦中餐": {"name": "校门口午餐9月.xlsx",
+                 "file_id": "amqzgcXVMrMWopCdyxkJrxnqzcQ8UbaJG"},
+    "医学院中餐": {"name": "医学院午餐9月.xlsx",
+                   "file_id": "qvuPzdurK1MyKwL2weiZ1xF8RzdijFdaJ"},
     # 杭电午餐9月.xlsx（协作者维护，2026-10-07 用 kdocs-cli 搜索确认）。
     # 杭电晚餐暂不配置：店家还没开放晚餐（云端虽有《杭电晚餐9月.xlsx》，
-    # 但正式开放后确认再用同一行格式补上 file_id 即可）。
-    "杭电午餐": {"file_id": "bDV7kDE3nxMmpbLBEXvL1xeYd5SMMSTRn"},
-    "东湖晚餐": {"file_id": "noJa93Xq9xM62hfVqj6UrxEmgLjAHmqka"},
-    "衣锦晚餐": {"file_id": "mAc5hDw1q1MV33kW8JE7xxnnW1KEdYc1V"},
-    "医学院晚餐": {"file_id": "PpnGwh9ERxMRByaRp2EHrxUgCDjP4kZpA"},
-}
-
-# 当前生效的默认目标是正式云表。测试时必须显式配置本轮新建的副本。
-DEFAULT_WPS_TABLES: Dict[str, Dict[str, str]] = {
-    sheet: dict(conf) for sheet, conf in DEFAULT_WPS_PRODUCTION_TABLES.items()
+    # 但正式开放后确认再用同一行格式补上即可）。
+    "杭电午餐": {"name": "杭电午餐9月.xlsx",
+                 "file_id": "bDV7kDE3nxMmpbLBEXvL1xeYd5SMMSTRn"},
+    "东湖晚餐": {"name": "东湖晚餐9月.xlsx",
+                 "file_id": "noJa93Xq9xM62hfVqj6UrxEmgLjAHmqka"},
+    "衣锦晚餐": {"name": "校门口晚餐9月.xlsx",
+                 "file_id": "mAc5hDw1q1MV33kW8JE7xxnnW1KEdYc1V"},
+    "医学院晚餐": {"name": "医学院晚餐9月.xlsx",
+                   "file_id": "PpnGwh9ERxMRByaRp2EHrxUgCDjP4kZpA"},
 }
 
 
@@ -104,11 +103,6 @@ DEFAULT_ADDRESS_ORDER: Dict[str, list] = {
 
 #: v4 及更早的杭电出厂地址顺序（迁移用：配置仍等于它才搬到新默认）。
 _V4_DEFAULT_HANGDIAN_ADDRESS_ORDER = ["北门", "东1门"]
-
-
-def default_wps_production_tables() -> Dict[str, Dict[str, str]]:
-    """正式排单表的 file_id（当前暂停使用，仅作切回备份）。"""
-    return {sheet: dict(conf) for sheet, conf in DEFAULT_WPS_PRODUCTION_TABLES.items()}
 
 
 def default_wps_address_order() -> Dict[str, list]:
@@ -142,28 +136,38 @@ def normalize_wps_address_order(value: Any,
     return result
 
 
-def default_wps_test_tables() -> Dict[str, str]:
-    """测试副本映射；默认为空，避免回退到过期副本。"""
-    return {}
+#: 「云端缺少目标日期列时仍补齐资料」默认勾选全部校区子表（含杭电午餐/晚餐）。
+DEFAULT_WPS_MISSING_DATE_FILL_TABLES = WPS_LOCAL_SHEETS
 
 
-def normalize_wps_test_tables(value: Any) -> Dict[str, str]:
-    """规整显式测试表映射，不从正式表或历史副本继承。"""
-    result = default_wps_test_tables()
-    if isinstance(value, dict):
-        for sheet, file_id in value.items():
-            if isinstance(sheet, str) and sheet.strip() and str(file_id or "").strip():
-                result[sheet.strip()] = str(file_id).strip()
-    return result
+def default_wps_missing_date_fill_tables() -> list[str]:
+    """返回默认勾选子表的副本，避免多个实例共享同一 list。"""
+    return list(DEFAULT_WPS_MISSING_DATE_FILL_TABLES)
 
 
-def normalize_wps_production_tables(value: Any) -> Dict[str, Dict[str, str]]:
-    """规整"正式表备份"映射：以 DEFAULT_WPS_PRODUCTION_TABLES 为底。
+def normalize_wps_missing_date_fill_tables(
+        value: Any, base: Optional[list[str]] = None) -> list[str]:
+    """规整「缺少目标日期列时仍补齐资料」允许的子表列表。
 
-    必须用独立的底表 —— 否则会被"当前生效表（测试副本）"覆盖，
-    备份就失去意义（曾经踩过这个坑）。
+    ``None``/无法解析时保留 ``base``（默认=全部 8 张子表）；显式空列表是有效值
+    （= 关闭此行为）。只保留已知的本地排单子表，去空白并去重。
     """
-    return normalize_wps_tables(value, base=default_wps_production_tables())
+    fallback = list(base) if base is not None else default_wps_missing_date_fill_tables()
+    if value is None:
+        return fallback
+    if isinstance(value, str):
+        items = value.splitlines()
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return fallback
+    known = set(DEFAULT_WPS_MISSING_DATE_FILL_TABLES)
+    result: list[str] = []
+    for item in items:
+        sheet = str(item or "").strip()
+        if sheet in known and sheet not in result:
+            result.append(sheet)
+    return result
 
 
 def default_wps_tables() -> Dict[str, Dict[str, str]]:
@@ -174,30 +178,86 @@ def default_wps_tables() -> Dict[str, Dict[str, str]]:
 def normalize_wps_tables(value: Any,
                          base: Optional[Dict[str, Dict[str, str]]] = None
                          ) -> Dict[str, Dict[str, str]]:
-    """把用户/磁盘上的表映射规整成 {子表名: {"file_id": str, "drive_id": str}}。
+    """把表映射规整成 ``{本地子表: {"name": str, "file_id": str, "drive_id"?: str}}``。
 
-    规则：以 ``base``（默认=当前生效表）为底，用传入值覆盖 file_id（非空才覆盖），
-    保证旧配置升级后仍能拿到新增子表的默认值；无法解析的输入直接退回默认值。
+    * 只接受固定的 8 个本地子表；其它键忽略。
+    * 未传/非 dict 时使用 ``base``（默认=出厂默认表）；显式传 dict 时，未提及的
+      子表保留 ``base`` 里的值（AppConfig 加载没有 base，则「未提及 = 未配置」，
+      不会把用户清空的映射再从默认表补回来）。
+    * 显式传 ``None`` / 空串 / 空 dict / ``{"name": "", "file_id": ""}`` 表示
+      取消该子表的映射（界面「留空 = 不上传」）。
+    * 只覆盖 ``file_id`` 且换成新 ID 时不能沿用旧名称（名称清空，界面提示重新
+      选择）；名称与 ID 都非空才算完整映射，由 ``effective_tables`` 再做校验。
     """
-    result = {k: dict(v) for k, v in (base or default_wps_tables()).items()}
-    if not isinstance(value, dict):
-        return result
+    defaults = default_wps_tables()
+    if value is None or not isinstance(value, dict):
+        source = base if base is not None else defaults
+        return {
+            sheet: dict(conf)
+            for sheet, conf in source.items()
+            if sheet in WPS_LOCAL_SHEETS
+        }
+    # 显式传入磁盘/界面映射 dict 时：没有 base（AppConfig 加载）就以空表为底，
+    # 「用户清空了某张表」不会因为出厂默认又被加回来；有 base（部分保存）则
+    # 以当前配置为底，未提及的子表保持原样。
+    result = {
+        sheet: dict(conf)
+        for sheet, conf in (base if base is not None else {}).items()
+        if sheet in WPS_LOCAL_SHEETS
+    }
     for sheet, conf in value.items():
         if not isinstance(sheet, str) or not sheet.strip():
             continue
-        entry = result.setdefault(sheet.strip(), {"file_id": ""})
+        name = sheet.strip()
+        if name not in WPS_LOCAL_SHEETS:
+            continue
+        if conf is None or (isinstance(conf, str) and not conf.strip()):
+            result.pop(name, None)
+            continue
         if isinstance(conf, str):
-            if conf.strip():
-                entry["file_id"] = conf.strip()
+            new_file = conf.strip()
+            override_name = ""
+            drive = ""
+            explicit_clear = False
         elif isinstance(conf, dict):
-            fid = str(conf.get("file_id") or "").strip()
-            if fid:
-                entry["file_id"] = fid
+            new_file = str(conf.get("file_id") or "").strip()
+            override_name = str(conf.get("name") or conf.get("file_name") or "").strip()
             drive = str(conf.get("drive_id") or "").strip()
-            if drive:
-                entry["drive_id"] = drive
-    # 去掉没有 file_id 的条目（未配置的表不参与同步）
-    return {sheet: conf for sheet, conf in result.items() if conf.get("file_id")}
+            # 三个字段全空 = 显式取消映射（界面清空该行时发送的就是空对象/空字段）。
+            explicit_clear = not (new_file or override_name or drive)
+        else:
+            continue
+        if explicit_clear:
+            result.pop(name, None)
+            continue
+        entry = dict(result.get(name, {}))
+        old_file = str(entry.get("file_id") or "")
+        if new_file:
+            entry["file_id"] = new_file
+            if new_file != old_file:
+                # 换了云文档：旧名称一定不对应新文件，不能沿用。
+                entry["name"] = override_name
+            elif override_name:
+                entry["name"] = override_name
+        elif override_name:
+            entry["name"] = override_name
+        # 旧配置只存了 file_id、没有 name：若仍等于出厂默认表，可安全补回默认名；
+        # 自定义 file_id 则保持名称空，界面提示重新搜索选择。
+        if (base is None and not entry.get("name")
+                and str(entry.get("file_id") or "") == str(defaults.get(name, {}).get("file_id") or "")):
+            entry["name"] = str(defaults.get(name, {}).get("name") or "")
+        if drive:
+            entry["drive_id"] = drive
+        if not str(entry.get("file_id") or "") and not str(entry.get("name") or ""):
+            result.pop(name, None)
+        else:
+            result[name] = entry
+    # 固定子表顺序，界面与指纹更稳定；没有任何名称/ID 的空壳条目一并丢掉。
+    return {
+        sheet: result[sheet]
+        for sheet in WPS_LOCAL_SHEETS
+        if sheet in result and (result[sheet].get("file_id") or result[sheet].get("name"))
+    }
 
 
 def clamp_split_ratio(value: object) -> float:
@@ -280,27 +340,24 @@ class AppConfig:
     # ---- WPS 云文档同步（见 design/WPS-CLOUD-SYNC-PLAN.md）----
     # 把本地排单表的内容增量写入云端排单表；单元格级写入，不整表覆盖。
     wps_enabled: bool = False
-    # 测试模式必须显式配置本轮新建副本；不会自动使用正式表或历史副本。
-    # v4 起出厂关闭（默认写正式表），因为出厂状态下没有副本可指。
-    wps_test_mode: bool = _DEFAULT_WPS_TEST_MODE
-    wps_test_file_id: str = "anUpCyxwE1MZcZc7KKpS1x625UG5Qwtg3"
-    wps_test_drive_id: str = "757726038"
-    wps_test_tables: Dict[str, Any] = field(default_factory=default_wps_test_tables)
-    # 正式排单表 ID 备份（当前暂停使用，切换回去时用得到）。
-    wps_production_tables: Dict[str, Any] = field(default_factory=default_wps_production_tables)
     wps_drive_id: str = "757726038"
     # 留空 = 自动查找内置 / 系统 PATH 里的 kdocs-cli。
     wps_cli_path: str = ""
+    # {本地子表: {name: 云端表格名称, file_id: 云文档 ID, drive_id?: 云盘 ID}}
     wps_tables: Dict[str, Any] = field(default_factory=default_wps_tables)
     # 目标日期顺延窗口：[start, 24) ∪ [0, end) 内运行则写入"运行日 + 1 天"。
     wps_target_hour_start: int = 20
     wps_target_hour_end: int = 10
-    # 是否写协作者通讯记号（备注列右侧第 2 列的周几数字）；测试模式下一律不写。
+    # 是否写协作者通讯记号（备注列右侧第 2 列的周几数字）。
     wps_marker_enabled: bool = True
     # 新增客户时是否按「列B 地址顺序」重排整张表（见 DEFAULT_ADDRESS_ORDER）。
     wps_sort_enabled: bool = True
     # {子表名: [地址, ...]}；空列表 = 该表按地址自然升序。
     wps_address_order: Dict[str, Any] = field(default_factory=default_wps_address_order)
+    # 云端缺少目标日期列时，仍补齐姓名/地址/电话/类型/餐种/总餐次/公式的子表
+    # （不写日期 1、不新建日期列）。默认全部 8 张；显式空列表 = 关闭。
+    wps_missing_date_fill_tables: list[str] = field(
+        default_factory=default_wps_missing_date_fill_tables)
     # 出厂默认值迁移版本号（见模块顶部 DEFAULTS_REVISION）；旧配置缺键 = 0。
     defaults_revision: int = DEFAULTS_REVISION
     config_path: Optional[str] = None
@@ -332,11 +389,6 @@ class AppConfig:
                  sss_unit_price: float = 1.9,
                  sss_idempotency_field: str = "",
                  wps_enabled: bool = False,
-                 wps_test_mode: bool = _DEFAULT_WPS_TEST_MODE,
-                 wps_test_file_id: str = "anUpCyxwE1MZcZc7KKpS1x625UG5Qwtg3",
-                 wps_test_drive_id: str = "757726038",
-                 wps_test_tables: Optional[Dict[str, Any]] = None,
-                 wps_production_tables: Optional[Dict[str, Any]] = None,
                  wps_drive_id: str = "757726038",
                  wps_cli_path: str = "",
                  wps_tables: Optional[Dict[str, Any]] = None,
@@ -345,6 +397,7 @@ class AppConfig:
                  wps_marker_enabled: bool = True,
                  wps_sort_enabled: bool = True,
                  wps_address_order: Optional[Dict[str, Any]] = None,
+                 wps_missing_date_fill_tables: Optional[Any] = None,
                  defaults_revision: int = DEFAULTS_REVISION,
                  config_path: Optional[str] = None,
                  *, url: Optional[str] = None, phone: Optional[str] = None) -> None:
@@ -426,16 +479,6 @@ class AppConfig:
         self.sss_idempotency_field = str(sss_idempotency_field or "").strip()
         # ---- WPS 云文档同步 ----
         self.wps_enabled = bool(wps_enabled)
-        self.wps_test_mode = bool(wps_test_mode)
-        self.wps_test_file_id = str(wps_test_file_id or "").strip()
-        self.wps_test_drive_id = str(wps_test_drive_id or "").strip()
-        self.wps_test_tables = normalize_wps_test_tables(wps_test_tables)
-        if (revision < 4 and self.wps_test_mode is _V3_DEFAULT_WPS_TEST_MODE
-                and not self.wps_test_tables):
-            # 只搬「开着测试模式、却一张副本都没配」这一种：那正是出厂状态，上传必然
-            # 被 `wps/cli.py` 拒绝。真配了副本的安装保留测试模式，不会被误翻成写正式表。
-            self.wps_test_mode = _DEFAULT_WPS_TEST_MODE
-        self.wps_production_tables = normalize_wps_production_tables(wps_production_tables)
         self.wps_drive_id = str(wps_drive_id or "").strip()
         self.wps_cli_path = str(wps_cli_path or "").strip()
         self.wps_tables = normalize_wps_tables(wps_tables)
@@ -452,6 +495,8 @@ class AppConfig:
         self.wps_marker_enabled = bool(wps_marker_enabled)
         self.wps_sort_enabled = bool(wps_sort_enabled)
         self.wps_address_order = normalize_wps_address_order(wps_address_order)
+        self.wps_missing_date_fill_tables = normalize_wps_missing_date_fill_tables(
+            wps_missing_date_fill_tables)
         if revision < 5:
             # v4 及更早的出厂顺序是「北门、东1门」：仍等于它的搬到新顺序，
             # 用户自己改过的（例如把东1门放在最前）一律不动。

@@ -33,9 +33,9 @@ def test_absent_keys_are_left_untouched(tmp_path):
     cfg.wps_drive_id = "原始DRIVE"
     cfg.wps_marker_enabled = True
 
-    assert bridge.save_wps_config({"test_mode": True}) == {"ok": True}
+    assert bridge.save_wps_config({"sort_enabled": False}) == {"ok": True}
 
-    assert cfg.wps_test_mode is True
+    assert cfg.wps_sort_enabled is False
     assert cfg.wps_enabled is True
     assert cfg.wps_cli_path == "/原始/路径"
     assert cfg.wps_drive_id == "原始DRIVE"
@@ -49,14 +49,10 @@ KEY_CASES = {
     # 这种 bug 会算出 bool(None) == False，与「保持原值」结果相同，测试就抓不到
     # （变异测试实测确认）。哨兵取 True、新值取 False，才能把两者区分开。
     "enabled": ("wps_enabled", True, False),
-    "test_mode": ("wps_test_mode", True, False),
     "marker_enabled": ("wps_marker_enabled", True, False),
     "sort_enabled": ("wps_sort_enabled", True, False),
     "cli_path": ("wps_cli_path", "当前路径", "新路径"),
     "drive_id": ("wps_drive_id", "当前DRIVE", "新DRIVE"),
-    "test_file_id": ("wps_test_file_id", "当前FID", "新FID"),
-    "test_drive_id": ("wps_test_drive_id", "当前TDID", "新TDID"),
-    "test_tables": ("wps_test_tables", {"东湖中餐": "当前T"}, {"东湖中餐": "新T"}),
 }
 # 除 KEY_CASES 外还要一起盯着「不该被动到」的字段
 EXTRA_SENTINELS = {"wps_address_order": {"衣锦中餐": ["外卖柜"]},
@@ -109,16 +105,13 @@ def test_present_keys_are_updated(tmp_path):
     cfg = bridge._config
 
     bridge.save_wps_config({
-        "enabled": True, "test_mode": True, "cli_path": " /usr/bin/kdocs ",
-        "drive_id": " D1 ", "test_file_id": " F1 ", "test_drive_id": " D2 ",
-        "marker_enabled": False, "sort_enabled": False,
+        "enabled": True, "cli_path": " /usr/bin/kdocs ",
+        "drive_id": " D1 ", "marker_enabled": False, "sort_enabled": False,
     })
 
-    assert cfg.wps_enabled is True and cfg.wps_test_mode is True
+    assert cfg.wps_enabled is True
     assert cfg.wps_cli_path == "/usr/bin/kdocs", "字符串要去空白"
     assert cfg.wps_drive_id == "D1"
-    assert cfg.wps_test_file_id == "F1"
-    assert cfg.wps_test_drive_id == "D2"
     assert cfg.wps_marker_enabled is False and cfg.wps_sort_enabled is False
 
 
@@ -155,15 +148,14 @@ def test_tables_and_address_order_go_through_normalizers(tmp_path):
     bridge = _bridge(tmp_path)
 
     bridge.save_wps_config({
-        "tables": {"  东湖中餐  ": " F1 ", "幽灵": {"file_id": ""}},
-        "test_tables": {"东湖中餐": " T1 ", "": "X"},
+        "tables": {"  东湖中餐  ": {"file_id": " F1 ", "name": " 东湖.xlsx "},
+                   "幽灵": {"file_id": "F9", "name": "幽灵.xlsx"}},
         "address_order": {"衣锦中餐": "外卖柜\n\n 校门口 "},
     })
 
-    # 归一化生效：去空白、丢掉没有 file_id 的条目
-    assert bridge._config.wps_tables["东湖中餐"] == {"file_id": "F1"}
+    # 归一化生效：去空白、只接受固定 8 个子表
+    assert bridge._config.wps_tables["东湖中餐"] == {"file_id": "F1", "name": "东湖.xlsx"}
     assert "幽灵" not in bridge._config.wps_tables
-    assert bridge._config.wps_test_tables == {"东湖中餐": "T1"}
     assert bridge._config.wps_address_order["衣锦中餐"] == ["外卖柜", "校门口"]
 
 
@@ -179,9 +171,9 @@ def test_partial_tables_payload_keeps_the_other_sheets(tmp_path):
     cfg.wps_tables = {"东湖中餐": {"file_id": "CUSTOM_DH"},
                       "衣锦中餐": {"file_id": "CUSTOM_YJ"}}
 
-    bridge.save_wps_config({"tables": {"东湖中餐": "NEW_ID"}})
+    bridge.save_wps_config({"tables": {"东湖中餐": {"file_id": "NEW_ID", "name": "新.xlsx"}}})
 
-    assert cfg.wps_tables["东湖中餐"] == {"file_id": "NEW_ID"}
+    assert cfg.wps_tables["东湖中餐"] == {"file_id": "NEW_ID", "name": "新.xlsx"}
     assert cfg.wps_tables["衣锦中餐"] == {"file_id": "CUSTOM_YJ"}, "没提到的子表不能被重置"
     assert len(cfg.wps_tables) == 2, "不该把出厂默认的其它表补回来"
 
@@ -371,3 +363,19 @@ def test_resolving_one_id_does_not_affect_another(tmp_path):
     assert first.event.is_set()
     assert not second.event.is_set(), "不该顺带唤醒另一个等待者"
     assert bridge.resolve_decision(second_id, "skip")["ok"] is True
+
+
+def test_clearing_a_table_mapping_via_payload_removes_it(tmp_path):
+    bridge = _bridge(tmp_path)
+    bridge._config.wps_tables = {
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"},
+        "衣锦中餐": {"name": "校门口午餐9月.xlsx", "file_id": "F2"},
+    }
+    assert bridge.save_wps_config({"tables": {
+        "东湖中餐": None,
+        "衣锦中餐": {"name": "校门口午餐9月.xlsx", "file_id": "F2"},
+        "杭电午餐": {"name": "杭电午餐9月.xlsx", "file_id": "F3"},
+    }}) == {"ok": True}
+    assert "东湖中餐" not in bridge._config.wps_tables
+    assert bridge._config.wps_tables["衣锦中餐"]["file_id"] == "F2"
+    assert bridge._config.wps_tables["杭电午餐"]["file_id"] == "F3"

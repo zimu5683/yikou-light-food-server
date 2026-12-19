@@ -157,10 +157,9 @@ def test_config_writes_are_rejected_while_operation_active(tmp_path):
     order = bridge.save_order_config({"url": "https://attacker.example"})
     sss = bridge.save_sss_config({"account": "attacker"})
     wps = bridge.save_wps_config({"cli_path": "/attacker"})
-    restore = bridge.restore_wps_production_tables()
     template = bridge.new_template("order", str(tmp_path / "模板.xlsx"))
 
-    for result in (order, sss, wps, restore, template):
+    for result in (order, sss, wps, template):
         assert result["ok"] is False
         assert result["status"] == "rejected"
         assert result["reason"] == "busy"

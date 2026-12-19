@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -126,41 +127,206 @@ def find_cli(explicit: str | os.PathLike[str] | None = None) -> str:
         "找不到 kdocs-cli 组件。请确认程序完整安装，或在「云文档同步」里手动指定路径。")
 
 def effective_tables(config: Any) -> dict[str, dict[str, str]]:
-    """返回当前实际生效的云端目标表，并拒绝过期或越权目标。
+    """返回用户当前配置的云端目标表（``wps_tables``），并做结构性校验。
 
-    测试模式一律写测试副本（且副本 ID 不能是正式表、也不能是已废弃的试验田）；
-    正式模式只允许写正式表 ID。「闪时送下单」的云端名单读取同样走这里，
-    这样测试模式下读的也是副本，不会拿正式表的数据做实验。
+    每个条目必须同时有云端表格名称 ``name`` 与云文档 ID ``file_id``；
+    名称与 ID 的**云端一致性**由 :func:`verify_effective_tables` 在实际访问云端
+    前调用 ``drive get-file-info`` 校验（改名/删除/重名都要拒绝）。多个本地子表
+    不能指向同一个云文档（否则会互相覆盖）。「闪时送下单」的云端名单读取同样
+    走这里与 :func:`verify_effective_tables`。
     """
-    production = {sheet: conf.get("file_id", "") for sheet, conf in
-                  (getattr(config, "wps_production_tables", None) or {}).items()}
-    legacy_test_ids = {
-        "H8vzKoTJVrMP7mA9QG591xqS9W8Bg57iG",
-        "qFBgqf13GxM7vPUbTSJmxxsrgopD4DnpA",
-        "p9P2p2NFfxMZjLXGZ1fyxxrFTBf9s81Kn",
-        "RBLtXB8x3rMcQhCp6zp11xGBN7Wey2xCD",
-        "afnJ5h5Di1M3U9VwX3rvxx9jpTn8EUw9o",
-        "rxYTF8Juk9MBbhkbfjE9Bx1dQ3vGeZ3zr",
-    }
-    if bool(getattr(config, "wps_test_mode", False)):
-        test = {sheet: str(fid).strip() for sheet, fid in
-                (getattr(config, "wps_test_tables", None) or {}).items()
-                if str(fid).strip()}
-        if not test:
-            raise WpsCloudError("测试模式未配置新的测试副本，拒绝写入；请先从正式表创建副本")
-        # 注意：必须比对正式表的 **file_id 值**，而不是 dict 的键（键是子表名）。
-        stale = {fid for fid in test.values() if fid in set(production.values())}
-        if stale:
-            raise WpsCloudError("测试副本配置包含正式表 ID，拒绝写入")
-        if set(test.values()) & legacy_test_ids:
-            raise WpsCloudError("测试副本配置包含已过期试验田 ID，拒绝写入")
-        return {sheet: {"file_id": fid} for sheet, fid in test.items()}
-    active = {sheet: dict(conf) for sheet, conf in
-              (getattr(config, "wps_tables", None) or {}).items()}
-    active_ids = {conf.get("file_id", "") for conf in active.values()}
-    if active_ids - set(production.values()):
-        raise WpsCloudError("正式模式目标包含非正式表 ID，拒绝写入")
+    raw = getattr(config, "wps_tables", None) or {}
+    if not isinstance(raw, Mapping):
+        raise WpsCloudError("云端表格映射配置格式非法，请重新选择")
+    active: dict[str, dict[str, str]] = {}
+    incomplete: list[str] = []
+    for sheet, conf in raw.items():
+        name_key = str(sheet or "").strip()
+        if not name_key:
+            continue
+        if isinstance(conf, str):
+            file_id, file_name, drive_id = conf.strip(), "", ""
+        elif isinstance(conf, Mapping):
+            file_id = str(conf.get("file_id") or "").strip()
+            file_name = str(conf.get("name") or conf.get("file_name") or "").strip()
+            drive_id = str(conf.get("drive_id") or "").strip()
+        else:
+            continue
+        if not file_id and not file_name:
+            continue
+        if not file_id or not file_name:
+            incomplete.append(name_key)
+            continue
+        entry = {"file_id": file_id, "name": file_name}
+        if drive_id:
+            entry["drive_id"] = drive_id
+        active[name_key] = entry
+    if incomplete:
+        raise WpsCloudError(
+            "以下子表的云端表格名称/ID 不完整，请重新搜索选择："
+            + "、".join(incomplete))
+    owners: dict[str, list[str]] = {}
+    for sheet, conf in active.items():
+        owners.setdefault(conf["file_id"], []).append(sheet)
+    duplicated = [(fid, sheets) for fid, sheets in owners.items() if len(sheets) > 1]
+    if duplicated:
+        detail = "；".join(
+            f"{'、'.join(sheets)} 指向同一云文档（file_id={fid}）"
+            for fid, sheets in duplicated)
+        raise WpsCloudError(
+            f"多个本地子表不能指向同一个云端表格，请分别选择：{detail}")
     return active
+
+
+def _normalize_file_name(value: Any) -> str:
+    """云端文件名比对口径：NFKC + 去首尾空白（不做模糊匹配）。"""
+    return unicodedata.normalize("NFKC", str(value or "")).strip()
+
+
+def _extract_file_info(payload: Any, *, fallback_file_id: str = "") -> dict[str, str]:
+    """从 ``drive get-file-info`` 的响应里取出 file_id / name / drive_id。"""
+    data: Any = payload
+    if isinstance(data, Mapping):
+        for key in ("detail", "file", "file_info", "fileInfo", "info", "item"):
+            nested = data.get(key)
+            if isinstance(nested, Mapping):
+                data = nested
+                break
+    if not isinstance(data, Mapping):
+        data = {}
+    file_id = ""
+    for key in ("file_id", "fileId", "fileID", "id", "fid"):
+        value = str(data.get(key) or "").strip()
+        if value:
+            file_id = value
+            break
+    name = ""
+    for key in ("name", "file_name", "fileName", "fname", "title"):
+        value = str(data.get(key) or "").strip()
+        if value:
+            name = value
+            break
+    drive_id = ""
+    for key in ("drive_id", "driveId", "driveID", "drive"):
+        value = data.get(key)
+        if isinstance(value, Mapping):
+            value = value.get("drive_id") or value.get("id")
+        text = str(value or "").strip()
+        if text:
+            drive_id = text
+            break
+    return {"file_id": file_id or fallback_file_id, "name": name, "drive_id": drive_id}
+
+
+def search_result_items(payload: Any, *, limit: int = 50) -> list[dict[str, str]]:
+    """把 ``drive search-files`` 响应规整成去重后的 ``[{name, file_id, drive_id}]``。"""
+    def find_list(node: Any, depth: int = 0) -> list[Any]:
+        if depth > 4 or not isinstance(node, Mapping):
+            return []
+        for key in ("items", "files", "file_list", "fileList", "list"):
+            value = node.get(key)
+            if isinstance(value, list):
+                return value
+            if isinstance(value, Mapping):
+                found = find_list(value, depth + 1)
+                if found:
+                    return found
+        for key in ("data", "result", "response"):
+            value = node.get(key)
+            if isinstance(value, Mapping):
+                found = find_list(value, depth + 1)
+                if found:
+                    return found
+        return []
+
+    raw_items = list(payload) if isinstance(payload, list) else find_list(payload)
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("type") or item.get("file_type") or "").lower()
+        if kind in ("folder", "dir", "directory") or item.get("is_folder") is True:
+            continue
+        info = _extract_file_info(item)
+        name = str(info.get("name") or "").strip()
+        file_id = str(info.get("file_id") or "").strip()
+        if not name or not file_id or file_id in seen:
+            continue
+        seen.add(file_id)
+        entry = {"name": name, "file_id": file_id}
+        drive_id = str(info.get("drive_id") or "").strip()
+        if drive_id:
+            entry["drive_id"] = drive_id
+        result.append(entry)
+        if len(result) >= max(1, int(limit)):
+            break
+    return result
+
+
+def verify_effective_tables(cli: Any, tables: Mapping[str, Mapping[str, str]]
+                            ) -> dict[str, dict[str, str]]:
+    """校验生效目标：每个云文档必须仍存在，且云端当前名称等于保存的名称。
+
+    返回规整后的映射（含云端返回的最新 drive_id，如有）。任何一张表读不到、
+    改名或名称不符都抛 :class:`WpsCloudError`，绝不悄悄换表或按旧 ID 硬写。
+    测试替身若没有提供 ``file_info`` / ``file_info_many``（也没有
+    ``get_file_info``）时跳过名称校验，保持离线单元测试替身兼容。
+    """
+    if not tables:
+        return {}
+    normalized = {sheet: dict(conf) for sheet, conf in tables.items()}
+    file_ids: list[str] = []
+    for conf in normalized.values():
+        fid = str(conf.get("file_id") or "").strip()
+        if fid and fid not in file_ids:
+            file_ids.append(fid)
+
+    def _method(obj: Any, attr: str) -> Any:
+        try:
+            value = getattr(obj, attr, None)
+        except Exception:  # noqa: BLE001 - 严格测试替身可能对未知属性抛错
+            return None
+        return value if callable(value) else None
+
+    many = _method(cli, "file_info_many")
+    single = _method(cli, "file_info") or _method(cli, "get_file_info")
+    infos: dict[str, Any] = {}
+    if callable(many):
+        try:
+            raw = many(file_ids)
+            if isinstance(raw, Mapping):
+                infos = {str(k): v for k, v in raw.items()}
+        except WpsCloudError:
+            raise
+    if not infos and file_ids and callable(single):
+        for fid in file_ids:
+            infos[fid] = single(fid)
+    if not infos:
+        return normalized
+
+    problems: list[str] = []
+    for sheet, conf in normalized.items():
+        fid = str(conf.get("file_id") or "").strip()
+        expected = str(conf.get("name") or "").strip()
+        info = _extract_file_info(infos.get(fid)) if fid in infos else {}
+        current_name = _normalize_file_name(info.get("name"))
+        if not info or not current_name:
+            problems.append(f"{sheet}（云端读不到名称或文件，file_id={fid}）")
+            continue
+        if current_name != _normalize_file_name(expected):
+            problems.append(
+                f"{sheet}（保存名称「{expected}」，云端现名「{current_name}」）")
+            continue
+        if info.get("drive_id"):
+            conf["drive_id"] = str(info["drive_id"]).strip()
+        if info.get("file_id") and info["file_id"] != fid:
+            problems.append(f"{sheet}（云端返回的 file_id 与配置不一致）")
+    if problems:
+        raise WpsCloudError(
+            "以下子表的云端表格名称或 file_id 已变化，请重新搜索选择："
+            + "；".join(problems))
+    return normalized
 
 def termux_cli_runtime() -> tuple[list[str], dict[str, str]]:
     """Termux/Android 上运行 kdocs-cli 需要的 (命令前缀, 额外环境变量)。
@@ -839,6 +1005,48 @@ class KdocsCli:
         if order2:
             params["order2"] = order2
         self._run("sheet", "range-sort", params=params)
+
+    def file_info(self, file_id: str) -> dict[str, str]:
+        """按 file_id 取云端文件信息（至少含 name / file_id / drive_id）。"""
+        data = self._run("drive", "get-file-info", params={"file_id": file_id})
+        return _extract_file_info(data, fallback_file_id=file_id)
+
+    def file_info_many(self, file_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+        """批量按 file_id 取文件信息；支持批量时合并成一条进程。"""
+        unique: list[str] = []
+        for fid in file_ids:
+            text = str(fid or "").strip()
+            if text and text not in unique:
+                unique.append(text)
+        if not unique:
+            return {}
+        if len(unique) == 1 or not self.batch_supported():
+            return {fid: self.file_info(fid) for fid in unique}
+        try:
+            with self.batch() as batch:
+                for fid in unique:
+                    batch.call("drive", "get-file-info", params={"file_id": fid})
+                results = batch.flush()
+        except WpsBatchError as exc:
+            if not exc.retryable:
+                raise
+            return {fid: self.file_info(fid) for fid in unique}
+        return {fid: _extract_file_info(data or {}, fallback_file_id=fid)
+                for fid, data in zip(unique, results)}
+
+    def search_files(self, keyword: str, *, page_size: int = 50,
+                     page_token: str = "") -> dict[str, Any]:
+        """按关键词搜索云文档（文件名匹配）；返回接口原始 data 字典。"""
+        text = str(keyword or "").strip()
+        if not text:
+            raise WpsCloudError("搜索关键词不能为空")
+        params: dict[str, Any] = {
+            "keyword": text, "type": "file_name", "file_type": "file",
+            "page_size": max(1, min(500, int(page_size))),
+        }
+        if page_token:
+            params["page_token"] = page_token
+        return self._run("drive", "search-files", params=params)
 
     def list_files(self, drive_id: str, parent_id: str = "0",
                    page_size: int = 200) -> list[dict[str, Any]]:

@@ -80,11 +80,10 @@ def reupload_env(tmp_path, monkeypatch):
     ledger_path = tmp_path / "wps_sync_state.json"
     bridge._config.excel_path = excel
     bridge._config.wps_enabled = True
-    bridge._config.wps_test_mode = False
     bridge._config.wps_marker_enabled = False
     bridge._config.wps_sort_enabled = False
-    bridge._config.wps_tables = {_SHEET: {"file_id": _FILE_ID}}
-    bridge._config.wps_production_tables = {_SHEET: {"file_id": _FILE_ID}}
+    bridge._config.wps_tables = {
+        _SHEET: {"name": "东湖午餐9月.xlsx", "file_id": _FILE_ID}}
     monkeypatch.setattr(bridge_module, "SyncLedger",
                         lambda *args, **kwargs: SyncLedger(ledger_path))
     monkeypatch.setattr(bridge, "_wps_cli", lambda: cloud)
@@ -279,8 +278,8 @@ def test_pending_record_blocks_check_write(reupload_env):
 def test_target_table_changed_blocks_check(reupload_env):
     env = reupload_env
     _upload_once(env)
-    env.bridge._config.wps_test_mode = True
-    env.bridge._config.wps_test_tables = {_SHEET: "TEST-COPY-FILE"}
+    env.bridge._config.wps_tables = {
+        _SHEET: {"name": "换表.xlsx", "file_id": "NEW-FILE"}}
 
     checked = env.bridge.wps_reupload_check([_SHEET])
     assert checked["ok"] is True

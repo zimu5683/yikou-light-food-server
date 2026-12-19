@@ -11,8 +11,7 @@
 * 云表：内存合成网格（``SyntheticCloud``），绝不联网、绝不碰真实文档；
 * 账本路径：``bridge_module.SyncLedger`` 指向 ``tmp_path``，绝不读写真实用户的
   ``wps_sync_state.json``；
-* 目标表：直接写进 ``AppConfig.wps_tables`` / ``wps_production_tables``，走真实的
-  ``effective_tables`` 校验。
+* 目标表：直接写进 ``AppConfig.wps_tables``，走真实的 ``effective_tables`` 校验。
 
 为什么必须这样测：R6 报告 4.1（W1）证明旧接线在“建计划”和“执行”处各新建了一个
 ``SyncLedger()``，于是 ``apply_plan`` 的 stale 比较退化成“同一时刻的两份相同快照”。
@@ -186,11 +185,10 @@ def wps_e2e(tmp_path, monkeypatch):
 
     bridge._config.excel_path = excel
     bridge._config.wps_enabled = True
-    bridge._config.wps_test_mode = False
     bridge._config.wps_marker_enabled = False
     bridge._config.wps_sort_enabled = False
-    bridge._config.wps_tables = {_SHEET: {"file_id": _FILE_ID}}
-    bridge._config.wps_production_tables = {_SHEET: {"file_id": _FILE_ID}}
+    bridge._config.wps_tables = {
+        _SHEET: {"name": "东湖午餐9月.xlsx", "file_id": _FILE_ID}}
     monkeypatch.setattr(bridge_module, "SyncLedger",
                         lambda *args, **kwargs: SyncLedger(ledger_path))
     monkeypatch.setattr(bridge, "_wps_cli", lambda: cloud)

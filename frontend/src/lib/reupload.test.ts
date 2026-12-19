@@ -54,7 +54,7 @@ function check(overrides: Partial<WpsReuploadCheckResult> = {}): WpsReuploadChec
     expires_at: '2026-11-10T21:10:00+08:00', expires_in: 600,
     ttl_seconds: 600, state: 'valid',
     summary: { sheets: 1, writeable_sheets: 1, to_resend: 1, present: 0, manual: 0, complete_sheets: 0, blocked_sheets: 0 },
-    tables: [table()], warnings: [], target_date: '2026-11-11', test_mode: false,
+    tables: [table()], warnings: [], target_date: '2026-11-11',
     ...overrides,
   }
 }
@@ -125,7 +125,7 @@ test('汇总行使用 summary 字段', () => {
 test('补传结果标题：只有 ok+ok 才叫完成，未知不冒充成功', () => {
   const okResult: WpsReuploadUploadResult = {
     ok: true, status: 'ok', reason: '', next_action: '', operation_id: 'op-1',
-    check_id: 'rw-1', target_date: '2026-11-11', test_mode: false,
+    check_id: 'rw-1', target_date: '2026-11-11',
     tables: [table({ write: { status: 'ok', reason: '', uncertain: false, next_action: '', people: 1, cells: 2, problems: [] } })],
     warnings: [],
   }

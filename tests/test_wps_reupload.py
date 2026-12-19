@@ -31,7 +31,7 @@ from tests.wps_ledger_harness import (
 )
 
 CFG = SimpleNamespace(
-    wps_enabled=True, wps_test_mode=False, wps_sort_enabled=False,
+    wps_enabled=True, wps_sort_enabled=False,
     wps_marker_enabled=False, wps_address_order={},
 )
 

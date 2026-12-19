@@ -135,7 +135,9 @@ from app.wps.cli import (
     KdocsCli,
     effective_tables,
     find_cli,
+    search_result_items,
     termux_cli_runtime,
+    verify_effective_tables,
 )
 
 
@@ -381,6 +383,8 @@ __all__ = [
     "effective_last_col",
     "effective_tables",
     "find_cli",
+    "search_result_items",
+    "verify_effective_tables",
     "find_marker_column",
     "find_target_column",
     "format_plan",

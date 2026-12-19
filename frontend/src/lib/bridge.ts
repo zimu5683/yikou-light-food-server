@@ -52,7 +52,7 @@ export type OperationMode =
   | 'check_update'
   | 'install_update'
   | 'wps_preview'
-  | 'wps_check_copies'
+  | 'wps_search_tables'
   | 'sss_day_orders'
   | 'wps_reupload_check'
   | 'wps_reupload_upload'
@@ -110,6 +110,28 @@ export interface ClearPasswordResult {
   summary: Record<string, unknown>
 }
 
+/** 本地子表 → 云端表格映射（名称与 file_id 必须同时匹配云端）。 */
+export interface WpsTableTarget {
+  name: string
+  file_id: string
+  drive_id?: string
+}
+
+export interface WpsSearchItem {
+  name: string
+  file_id: string
+  drive_id?: string
+}
+
+export interface WpsSearchTablesResult {
+  ok: boolean
+  items: WpsSearchItem[]
+  reason?: string
+  next_action?: string
+  code?: string
+  status?: string
+}
+
 export interface AppConfigState {
   target_url: string
   phone_number: string
@@ -135,21 +157,20 @@ export interface AppConfigState {
   sss_idempotency_field?: string
   /** WPS 云文档同步：把本地排单表增量写入云端排单表。 */
   wps_enabled: boolean
-  wps_test_mode: boolean
-  wps_test_file_id: string
-  wps_test_drive_id: string
   wps_drive_id: string
   wps_cli_path: string
-  wps_tables: Record<string, { file_id: string; drive_id?: string }>
-  wps_test_tables: Record<string, string>
+  wps_tables: Record<string, WpsTableTarget>
   wps_target_hour_start: number
   wps_target_hour_end: number
   wps_marker_enabled: boolean
+  wps_missing_date_fill_tables: string[]
 }
 
 /** 云文档同步状态（bridge.wps_status 返回）。 */
 export interface WpsTableState {
   sheet: string
+  name: string
+  drive_id?: string
   file_id: string
   effective_file_id: string
   last_sync: string
@@ -159,8 +180,8 @@ export interface WpsTableState {
 export interface WpsStatus {
   ok: boolean
   reason?: string
+  mapping_error?: string
   enabled: boolean
-  test_mode: boolean
   cli_path: string
   cli_found: boolean
   authenticated: boolean
@@ -170,17 +191,12 @@ export interface WpsStatus {
   marker_enabled: boolean
   /** 云表按地址顺序重排：总开关。 */
   sort_enabled: boolean
+  /** 云端缺少目标日期列时，仍补齐资料（但不写日期 1）的子表。 */
+  missing_date_fill_tables: string[]
   /** 每张子表的地址顺序清单；空数组 = 该表按地址升序。 */
   address_order: Record<string, string[]>
   /** 出厂默认顺序（界面「恢复默认」用，避免前后端各写一份）。 */
   address_order_defaults: Record<string, string[]>
-  test_file_id?: string
-  /** 测试模式下每张正式表对应的测试副本。 */
-  test_tables?: Record<string, string>
-  /** 当前写入目标是否全部是测试副本（不与正式表重合）。 */
-  writing_test_copies?: boolean
-  /** 正式排单表 ID 备份（暂停使用，可用于切回）。 */
-  production_tables?: Record<string, string>
   state_path?: string
   tables: WpsTableState[]
 }
@@ -263,26 +279,6 @@ export interface WpsExecutionSummary {
   [key: string]: unknown
 }
 
-export interface WpsCopyCheckItem {
-  sheet: string
-  file_id: string
-  production_id: string
-  status: 'aligned' | 'drifted' | 'same_as_production' | 'unreadable' | 'production_unreadable'
-  rows?: number
-  production_rows?: number
-  missing?: string[]
-  extra?: string[]
-  reason?: string
-}
-
-export interface WpsCopyCheck {
-  ok: boolean
-  reason?: string
-  drifted?: string[]
-  all_aligned?: boolean
-  tables?: WpsCopyCheckItem[]
-}
-
 export interface WpsTableCounts {
   to_update: number
   to_append: number
@@ -305,6 +301,8 @@ export interface WpsStructuredChange {
   target_ok: boolean
   target_blocked: boolean
   target_occupied: string
+  /** 云端没有目标日期列：本次只补齐资料，不写日期 1。 */
+  target_missing?: boolean
   needs_write: boolean
   local_rows: Array<number | string>
   address: string
@@ -329,6 +327,8 @@ export interface WpsStructuredTable {
   target_date: string
   target_col: number
   target_header: string
+  /** 云端没有目标日期列（仅勾选的子表才允许这样补齐）。 */
+  target_missing?: boolean
   weekday_number: number
   blocked_reason: string
   counts: WpsTableCounts
@@ -343,6 +343,22 @@ export interface WpsStructuredTable {
 export interface WpsBlockedItem {
   sheet: string
   reason: string
+}
+
+export interface WpsMissingDateFillTable {
+  sheet: string
+  rows: number
+  write_rows: number
+  new_rows: number
+}
+
+/** 云端缺少目标日期列时，本次只补齐资料（不写日期 1）的说明。 */
+export interface WpsMissingDateFill {
+  sheets: string[]
+  tables: WpsMissingDateFillTable[]
+  rows: number
+  write_rows: number
+  message: string
 }
 
 export interface WpsFingerprint {
@@ -370,13 +386,13 @@ export interface WpsPreviewResult {
   context_fingerprint: string
   plan_fingerprint: string
   fingerprint: WpsFingerprint
-  target_tables: Record<string, { file_id: string; drive_id?: string }>
+  target_tables: Record<string, { name?: string; file_id: string; drive_id?: string }>
   target_date: string
-  test_mode: boolean
-  text?: string
+    text?: string
   tables: WpsStructuredTable[]
   blocked: WpsBlockedItem[]
   warnings: string[]
+  missing_date_fill?: WpsMissingDateFill | null
   state?: string
   /** W6：预览阶段只有计划；`summary/stats` 在预览里也是计划口径。 */
   planned_summary?: WpsPlannedSummary
@@ -408,10 +424,10 @@ export interface WpsUploadResult {
   operation_id: string
   preview_id?: string
   target_date?: string
-  test_mode?: boolean
-  failed?: number
+    failed?: number
   written?: number
   failed_sheets?: string[]
+  missing_date_fill?: WpsMissingDateFill | null
   text?: string
   message?: string
   uncertain?: boolean
@@ -540,11 +556,10 @@ export interface WpsReuploadCheckResult {
   tables: WpsReuploadTable[]
   warnings: string[]
   target_date: string
-  test_mode: boolean
   context_fingerprint?: string
   plan_fingerprint?: string
   fingerprint?: WpsFingerprint
-  target_tables?: Record<string, { file_id?: string; target_date?: string }>
+  target_tables?: Record<string, { name?: string; file_id?: string; target_date?: string }>
   archive_warnings?: string[]
 }
 
@@ -559,7 +574,6 @@ export interface WpsReuploadUploadResult {
   executor_operation_id?: string
   check_id: string
   target_date: string
-  test_mode: boolean
   planned_summary?: WpsPlannedSummary | null
   execution_summary?: WpsExecutionSummary | null
   summary?: Record<string, unknown>
@@ -935,18 +949,17 @@ export interface FieldErrors {
 /** 云文档同步配置（只包含这个页签会改的字段）。 */
 export interface WpsConfigPayload {
   enabled: boolean
-  test_mode: boolean
   cli_path: string
   drive_id: string
-  test_file_id: string
-  test_drive_id: string
   marker_enabled: boolean
   /** 排序总开关；不带该字段时后端保持原值。 */
   sort_enabled?: boolean
+  /** 云端缺少目标日期列时，仍补齐资料（不写日期 1）的子表。 */
+  missing_date_fill_tables?: string[]
   /** 每张子表的地址顺序（传数组）；空数组 = 该表按地址升序。 */
   address_order?: Record<string, string[]>
-  tables: Record<string, { file_id: string; drive_id?: string }>
-  test_tables: Record<string, string>
+  /** 8 个本地子表完整回传；null = 未选择/取消映射。 */
+  tables: Record<string, WpsTableTarget | null>
 }
 
 // ---------- window 声明 ----------
@@ -980,7 +993,8 @@ interface BackendApi {
   pending_interactions(operationId?: string): Promise<PendingInteractionsResult>
   wps_authorize(): Promise<{ ok: boolean; reason?: string; hint?: string }>
   wps_logout(): Promise<{ ok: boolean; reason?: string }>
-  wps_check_copies(): Promise<WpsCopyCheck>
+  /** 按关键词搜索云端表格（只读），供「上传表格对应关系」选择目标表。 */
+  wps_search_tables(keyword: string): Promise<WpsSearchTablesResult>
   /** 只读核对「最近一次上传」缺哪些订单；sheets 省略 = 全部有记录的子表。 */
   wps_reupload_check(sheets?: string[]): Promise<WpsReuploadCheckResult>
   /** 按核对结果只补缺失的格子（checkId 来自 wps_reupload_check）。 */
@@ -1072,7 +1086,7 @@ const REQUEST_TIMEOUT_MS: Record<string, number> = {
   wps_reupload_check: 120_000,
   wps_reupload_upload: 240_000,
   sss_day_orders: 120_000,
-  wps_check_copies: 120_000,
+  wps_search_tables: 60_000,
   // 诊断日志都是本地读盘：列表很快；读取最多 1 MiB，30s 足够。
   sss_diagnostics_files: 15_000,
   sss_diagnostics_read: 30_000,
@@ -1501,16 +1515,16 @@ function mockState(): AppState {
       sss_preflight: false,
       sss_idempotency_field: '',
       wps_enabled: false,
-      wps_test_mode: true,
-      wps_test_file_id: '',
-      wps_test_drive_id: '',
       wps_drive_id: '',
       wps_cli_path: '',
       wps_tables: {},
-      wps_test_tables: {},
       wps_target_hour_start: 20,
       wps_target_hour_end: 10,
       wps_marker_enabled: true,
+      wps_missing_date_fill_tables: [
+        '东湖中餐', '衣锦中餐', '医学院中餐', '杭电午餐',
+        '东湖晚餐', '衣锦晚餐', '医学院晚餐', '杭电晚餐',
+      ],
     },
     passwords: { order: '', sss: '' },
   }

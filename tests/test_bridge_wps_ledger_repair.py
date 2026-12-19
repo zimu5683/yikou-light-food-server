@@ -85,11 +85,10 @@ def env(tmp_path, monkeypatch):
 
     bridge._config.excel_path = excel
     bridge._config.wps_enabled = True
-    bridge._config.wps_test_mode = False
     bridge._config.wps_marker_enabled = False
     bridge._config.wps_sort_enabled = False
-    bridge._config.wps_tables = {SHEET: {"file_id": FILE_ID}}
-    bridge._config.wps_production_tables = {SHEET: {"file_id": FILE_ID}}
+    bridge._config.wps_tables = {
+        SHEET: {"name": "东湖午餐9月.xlsx", "file_id": FILE_ID}}
     monkeypatch.setattr(bridge_module, "SyncLedger",
                         lambda *args, **kwargs: SyncLedger(ledger_path))
     monkeypatch.setattr(bridge, "_wps_cli", lambda: cloud)

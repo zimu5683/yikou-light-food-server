@@ -127,6 +127,7 @@ def _plan_fingerprint(plan: SheetPlan | None) -> str:
             "fill_type": bool(change.fill_type),
             "fill_kind": bool(change.fill_kind),
             "fill_formula": bool(change.fill_formula),
+            "target_missing": bool(change.target_missing),
         })
     payload = {
         "sheet": plan.sheet,
@@ -134,6 +135,7 @@ def _plan_fingerprint(plan: SheetPlan | None) -> str:
         "target_date": (plan.target_date.isoformat() if plan.target_date else ""),
         "target_col": int(plan.target_col or 0),
         "target_header": str(plan.target_header or ""),
+        "target_missing": bool(plan.target_missing),
         "weekday_number": int(plan.weekday_number or 0),
         "columns": {str(key): int(value or 0)
                     for key, value in (plan.columns or {}).items()},
@@ -384,7 +386,10 @@ def _classify_intent(detail: Mapping[str, Any], *,
     local_meals = _int(detail.get("local_meals"), 0)
     actual_total_raw = detail.get("actual_total")
     actual_total = None if actual_total_raw is None else _int(actual_total_raw)
-    expected_target = _text(detail.get("target_expected")) or CELL_MARK
+    target_missing = bool(detail.get("target_missing"))
+    expected_target = _text(detail.get("target_expected"))
+    if not target_missing:
+        expected_target = expected_target or CELL_MARK
     before_target = _text(detail.get("target_before"))
     actual_target = _text(detail.get("actual_target"))
     total_match = bool(detail.get("total_match"))
@@ -666,6 +671,7 @@ class SheetCheck:
             "warnings": list(self.warnings),
             "target_col": _int(self.details.get("target_col"), 0),
             "target_header": _text(self.details.get("target_header")),
+            "target_missing": bool(self.details.get("target_missing")),
             "last_upload": self.record_identity(),
             "plan_fingerprint": self.plan_fingerprint,
         }
@@ -689,8 +695,11 @@ def _intent_payload(state: IntentState) -> dict[str, Any]:
         "expected_total": state.expected_total,
         "before_total": state.before_total,
         "actual_total": state.actual_total,
-        "expected_mark": _text(detail.get("target_expected")) or CELL_MARK,
+        "expected_mark": (_text(detail.get("target_expected"))
+                          if detail.get("target_missing")
+                          else (_text(detail.get("target_expected")) or CELL_MARK)),
         "actual_mark": _text(detail.get("actual_target")),
+        "target_missing": bool(detail.get("target_missing")),
         "actual_row": state.row,
         "reason": state.reason,
     }
@@ -780,7 +789,7 @@ def check_sheet(cli: Any, ref: UploadRecordRef, *,
         return check
     current_file = _text(conf.get("file_id"))
     if current_file != file_id:
-        check.reason = ("目标云文档已变化（测试/正式切换或换了文件），"
+        check.reason = ("目标云文档已变化（换了文件），"
                         "补传可能写到别的表，已拒绝；请重新预览")
         return check
     check.marker_enabled = bool(record.get("marker_enabled"))
@@ -902,6 +911,8 @@ def check_sheet(cli: Any, ref: UploadRecordRef, *,
             run_date=_source_run_date(record, target),
             address_order=getattr(config, "wps_address_order", None),
             sort_enabled=bool(getattr(config, "wps_sort_enabled", True)),
+            fill_missing_date_sheets=getattr(
+                config, "wps_missing_date_fill_tables", None),
             log=emit,
         )
     except Exception as exc:  # noqa: BLE001 - 计划失败一律不写
@@ -918,7 +929,7 @@ def check_sheet(cli: Any, ref: UploadRecordRef, *,
         check.status = SHEET_BLOCKED
         check.reason = plan.blocked_reason
         return check
-    if not plan.target_col:
+    if not plan.target_col and not plan.target_missing:
         check.status = SHEET_BLOCKED
         check.reason = ("云端表里没有目标日期列，无法补传（通常是协作者还没加"
                         "当天的列），请重新预览核对")
@@ -991,14 +1002,14 @@ def reupload_context(config: Any, effective_tables: Mapping[str, Any]) -> dict[s
     for sheet, conf in (effective_tables or {}).items():
         if isinstance(conf, Mapping):
             tables[str(sheet)] = {
+                "name": _text(conf.get("name")),
                 "file_id": _text(conf.get("file_id")),
                 "drive_id": _text(conf.get("drive_id")),
             }
         else:
-            tables[str(sheet)] = {"file_id": _text(conf), "drive_id": ""}
+            tables[str(sheet)] = {"name": "", "file_id": _text(conf), "drive_id": ""}
     return {
         "wps_enabled": bool(getattr(config, "wps_enabled", False)),
-        "test_mode": bool(getattr(config, "wps_test_mode", False)),
         "sort_enabled": bool(getattr(config, "wps_sort_enabled", True)),
         "marker_enabled": bool(getattr(config, "wps_marker_enabled", True)),
         "address_order": address_order,

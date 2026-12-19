@@ -6,10 +6,8 @@ Promise）。改动前 `tests/` 只碰过其中 11 个，剩下 26 个没有任�
 
 * ``bridge_ready`` —— 前端握手，返回 40+ 字段的初始状态（前端 ``AppState`` 的镜像）。
   字段缺失或改名会让界面**静默失灵**。
-* ``wps_status`` —— 云同步状态。里面那个 ``writing_test_copies`` 是**安全指示灯**：
-  它判断「当前实际写入的是测试副本还是正式表」，判错会让用户以为在安全测试、
-  实际却在改协作者的正式表。
-* ``worker_alive`` / ``set_split_ratio`` / ``restore_wps_production_tables``
+* ``wps_status`` —— 云同步状态（含当前上传表格映射）。
+* ``worker_alive`` / ``set_split_ratio``
   —— 其余状态与配置动作。
 """
 from __future__ import annotations
@@ -73,8 +71,7 @@ def test_bridge_ready_config_carries_every_field_the_frontend_needs(tmp_path):
         "sss_use_fixed_address", "sss_fixed_lnt", "sss_fixed_lat",
         "sss_fixed_area_code", "sss_fixed_address_detail", "sss_dry_run",
         "sss_preflight", "sss_idempotency_field",
-        "wps_enabled", "wps_test_mode", "wps_test_file_id", "wps_test_drive_id",
-        "wps_test_tables", "wps_drive_id", "wps_cli_path", "wps_tables",
+        "wps_enabled", "wps_drive_id", "wps_cli_path", "wps_tables",
         "wps_target_hour_start", "wps_target_hour_end", "wps_marker_enabled",
     }
     assert expected <= set(config), f"缺少字段：{sorted(expected - set(config))}"
@@ -138,15 +135,16 @@ def test_bridge_ready_returns_a_fresh_top_level_mapping(tmp_path):
     它是深拷贝而依赖错的保证。
     """
     bridge = _bridge(tmp_path)
-    bridge._config.wps_tables = {"东湖中餐": {"file_id": "F1"}}
+    bridge._config.wps_tables = {"东湖中餐": {"name": "东湖.xlsx", "file_id": "F1"}}
 
     config = bridge.bridge_ready()["config"]
 
     # 外层是新 dict：加键不会影响配置
-    config["wps_tables"]["新表"] = {"file_id": "X"}
+    config["wps_tables"]["新表"] = {"name": "X.xlsx", "file_id": "X"}
     assert "新表" not in bridge._config.wps_tables
     # 取值确实来自配置
     assert config["wps_tables"]["东湖中餐"]["file_id"] == "F1"
+    assert config["wps_tables"]["东湖中餐"]["name"] == "东湖.xlsx"
 
 
 def test_bridge_ready_reflects_config_changes_between_calls(tmp_path):
@@ -161,87 +159,60 @@ def test_bridge_ready_reflects_config_changes_between_calls(tmp_path):
 # ----------------------------------------------------------------------
 # wps_status：安全指示灯
 # ----------------------------------------------------------------------
-def _patch_status_env(monkeypatch, tmp_path, *, tables, production,
-                      test_tables=None, test_mode=False, cli=None, effective=None):
+def _patch_status_env(monkeypatch, tmp_path, *, tables, cli=None, effective=None):
     monkeypatch.setattr(bridge_module, "SyncLedger",
                         lambda *a, **k: SyncLedger(tmp_path / "wps_sync_state.json"))
     monkeypatch.setattr(bridge_module, "effective_tables",
                         lambda _cfg: effective if effective is not None else tables)
     bridge = _bridge(tmp_path)
     bridge._config.wps_tables = tables
-    bridge._config.wps_production_tables = production
-    bridge._config.wps_test_tables = test_tables or {}
-    bridge._config.wps_test_mode = test_mode
     fake = cli if cli is not None else _FakeCli()
     monkeypatch.setattr(bridge, "_wps_cli", lambda: fake)
     return bridge
 
 
-def test_wps_status_reports_writing_test_copies_when_targets_are_copies(tmp_path, monkeypatch):
-    """生效目标是测试副本（不在正式表里）→ writing_test_copies 必须为 True。"""
-    bridge = _patch_status_env(
-        monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "COPY"}},
-        production={"东湖中餐": {"file_id": "PROD"}},
-        test_tables={"东湖中餐": "COPY"}, test_mode=True,
-        effective={"东湖中餐": {"file_id": "COPY"}})
-
-    status = bridge.wps_status()
-
-    assert status["writing_test_copies"] is True
-    assert status["effective_targets"] == ["COPY"]
-    assert status["production_tables"] == {"东湖中餐": "PROD"}
-
-
-def test_wps_status_reports_not_writing_copies_when_target_is_production(tmp_path, monkeypatch):
-    """生效目标就是正式表 → 必须是 False，否则用户会以为在安全测试。"""
-    bridge = _patch_status_env(
-        monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "PROD"}},
-        production={"东湖中餐": {"file_id": "PROD"}},
-        effective={"东湖中餐": {"file_id": "PROD"}})
-
-    status = bridge.wps_status()
-
-    assert status["writing_test_copies"] is False
-
-
-def test_wps_status_with_no_effective_targets_is_not_writing_copies(tmp_path, monkeypatch):
-    """一张生效表都没有时不能报成「正在写副本」。"""
-    bridge = _patch_status_env(monkeypatch, tmp_path, tables={}, production={},
-                               effective={})
-    assert bridge.wps_status()["writing_test_copies"] is False
-
-
 def test_wps_status_shape_and_defaults(tmp_path, monkeypatch):
     bridge = _patch_status_env(
         monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "F1"}},
-        production={"东湖中餐": {"file_id": "P1"}})
+        tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
 
     status = bridge.wps_status()
 
     assert status["ok"] is True
-    assert status["enabled"] is False and status["test_mode"] is False
+    assert status["enabled"] is False
+    assert "test_mode" not in status
+    assert "writing_test_copies" not in status
     assert status["cli_found"] is True and status["cli_path"] == "/fake/kdocs-cli"
     assert status["authenticated"] is True
     assert status["marker_enabled"] is True and status["sort_enabled"] is True
     assert status["state_path"].endswith("wps_sync_state.json")
+    assert status["mapping_error"] == ""
     # 出厂地址顺序要原样带给界面（「恢复默认」按钮用），且必须是副本。
-    # 说明：default_wps_address_order() 本身每次就返回新的 dict + 新的 list，
-    # 所以「直接返回它」与「再包一层推导式」等价（变异测试确认属等价变异）；
-    # 这条断言锁的是**可观察行为**：改返回值不会污染下一次调用。
     defaults = status["address_order_defaults"]
     assert "东湖中餐" in defaults and isinstance(defaults["东湖中餐"], list)
     defaults["东湖中餐"].append("篡改")
     assert "篡改" not in bridge.wps_status()["address_order_defaults"]["东湖中餐"]
 
 
+def test_wps_status_reports_mapping_error_for_incomplete_mapping(tmp_path, monkeypatch):
+    async def _unused():
+        return None
+    bridge = _bridge(tmp_path)
+    bridge._config.wps_tables = {"东湖中餐": {"name": "", "file_id": "F1"}}
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _FakeCli())
+
+    status = bridge.wps_status()
+
+    assert "重新搜索选择" in status["mapping_error"]
+    assert status["tables"][0]["sheet"] == "东湖中餐"
+    assert status["tables"][0]["file_id"] == "F1"
+
+
 def test_wps_status_target_date_and_tables(tmp_path, monkeypatch):
     bridge = _patch_status_env(
         monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "F1"}},
-        production={"东湖中餐": {"file_id": "P1"}})
+        tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1",
+                             "drive_id": "D1"}})
 
     status = bridge.wps_status()
 
@@ -251,6 +222,8 @@ def test_wps_status_target_date_and_tables(tmp_path, monkeypatch):
     from app.wps.sync import weekday_number
     assert status["weekday_number"] == weekday_number(_dt.date.today())
     assert [t["sheet"] for t in status["tables"]] == ["东湖中餐"]
+    assert status["tables"][0]["name"] == "东湖午餐9月.xlsx"
+    assert status["tables"][0]["drive_id"] == "D1"
     assert status["tables"][0]["file_id"] == "F1"
     assert status["tables"][0]["effective_file_id"] == "F1"
     assert status["tables"][0]["last_sync"] == "" and status["tables"][0]["last_people"] == 0
@@ -263,8 +236,7 @@ def test_wps_status_survives_missing_cli(tmp_path, monkeypatch):
 
     bridge = _patch_status_env(
         monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "F1"}},
-        production={"东湖中餐": {"file_id": "P1"}})
+        tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
     monkeypatch.setattr(bridge, "_wps_cli", boom)
 
     status = bridge.wps_status()
@@ -278,8 +250,7 @@ def test_wps_status_reads_ledger_last_sync(tmp_path, monkeypatch):
     """账本里有当天批次时，要带出 last_sync / last_people。"""
     bridge = _patch_status_env(
         monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "F1"}},
-        production={"东湖中餐": {"file_id": "P1"}})
+        tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
     target = bridge.wps_status()["target_date"]
     ledger = SyncLedger(tmp_path / "wps_sync_state.json")
     ledger.record(target, "F1", {"张三": 6, "李四": 3})
@@ -289,8 +260,6 @@ def test_wps_status_reads_ledger_last_sync(tmp_path, monkeypatch):
 
     entry = status["tables"][0]
     assert entry["last_people"] == 2
-    # synced_at 由 record() 用当前时间写入，形如 2026-09-16T21:00:00
-    assert entry["last_sync"]
     _dt.datetime.fromisoformat(entry["last_sync"])
 
 
@@ -298,8 +267,7 @@ def test_wps_status_without_ledger_entry_reports_never_synced(tmp_path, monkeypa
     """账本里没有该表的批次时，last_sync 为空、last_people 为 0。"""
     bridge = _patch_status_env(
         monkeypatch, tmp_path,
-        tables={"东湖中餐": {"file_id": "F1"}},
-        production={"东湖中餐": {"file_id": "P1"}})
+        tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
 
     entry = bridge.wps_status()["tables"][0]
 
@@ -347,31 +315,3 @@ def test_set_split_ratio_clamps_and_persists(tmp_path, given, expected):
     assert bridge._config.split_ratio == expected
     # 落盘后重新加载仍是夹紧后的值
     assert AppConfig.load(str(tmp_path / "config.json")).split_ratio == expected
-
-
-# ----------------------------------------------------------------------
-# restore_wps_production_tables
-# ----------------------------------------------------------------------
-def test_restore_reports_when_no_backup_exists(tmp_path):
-    bridge = _bridge(tmp_path)
-    bridge._config.wps_production_tables = {}
-    assert bridge.restore_wps_production_tables() == {
-        "ok": False, "reason": "没有保存正式表备份"}
-
-
-def test_restore_switches_write_target_back_to_production(tmp_path):
-    bridge = _bridge(tmp_path)
-    bridge._config.wps_tables = {"东湖中餐": {"file_id": "COPY"}}
-    bridge._config.wps_production_tables = {"东湖中餐": {"file_id": "PROD"}}
-
-    got = bridge.restore_wps_production_tables()
-
-    assert got == {"ok": True, "tables": {"东湖中餐": "PROD"}}
-    assert bridge._config.wps_tables["东湖中餐"]["file_id"] == "PROD"
-    # 切回正式表是**危险动作**，必须留下 WARN 日志
-    logs = [e["payload"]["msg"] for e in bridge.drain_events(0)["events"]
-            if e["event"] == "log"]
-    assert any("切回正式排单表" in line for line in logs)
-    levels = [e["payload"]["level"] for e in bridge.drain_events(0)["events"]
-              if e["event"] == "log" and "切回正式排单表" in e["payload"]["msg"]]
-    assert levels == ["WARN"]

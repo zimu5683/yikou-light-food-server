@@ -90,12 +90,8 @@ def make_config(tmp_path=None, **overrides):
     path = str(tmp_path / "闪时送.xlsx") if tmp_path is not None else ""
     config = SimpleNamespace(
         wps_cli_path="",
-        wps_test_mode=False,
-        wps_tables={"东湖中餐": {"file_id": LUNCH_FILE},
-                    "东湖晚餐": {"file_id": DINNER_FILE}},
-        wps_production_tables={"东湖中餐": {"file_id": LUNCH_FILE},
-                               "东湖晚餐": {"file_id": DINNER_FILE}},
-        wps_test_tables={},
+        wps_tables={"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": LUNCH_FILE},
+                    "东湖晚餐": {"name": "东湖晚餐9月.xlsx", "file_id": DINNER_FILE}},
         wps_target_hour_start=20,
         wps_target_hour_end=10,
         sss_excel_path=path or None,
@@ -284,8 +280,8 @@ def test_read_cloud_meal_refuses_when_the_sheet_cannot_be_read_in_full():
 
 def test_collect_day_orders_skips_unconfigured_table():
     config = make_config()
-    config.wps_tables = {"东湖中餐": {"file_id": LUNCH_FILE}}
-    config.wps_production_tables = dict(config.wps_tables)
+    config.wps_tables = {"东湖中餐": {"name": "东湖午餐9月.xlsx",
+                                     "file_id": LUNCH_FILE}}
     cli = FakeCli({LUNCH_FILE: build_sheet([("张三", "b2", "13800000001", "1")])})
     meals = si.collect_day_orders(config, target=TARGET, cli=cli)
     by_meal = {meal.meal: meal for meal in meals}

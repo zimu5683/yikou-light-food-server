@@ -4,7 +4,7 @@ W5：``wps_enabled=False`` 时服务端**自己**拒绝预览与上传（不靠�
 即使客户端手里还攥着关闭之前拿到的 ``preview_id``，也不能写一个字；拒绝时
 外部（云端）写入次数必须是 0。
 
-W7：``wps_preview`` / ``wps_check_copies`` / ``sss_day_orders`` 都会读同一批云表
+W7：``wps_preview`` / ``wps_search_tables`` / ``sss_day_orders`` 都会读同一批云表
 （消耗金山每日额度），``sss_day_orders`` 还会把名单留档进《闪时送.xlsx》——
 它可能是闪时送下单来源。三者必须与 ``wps_upload``/订单/闪时送任务共用同一个
 原子占位：冲突立即拒绝，不排队、不嵌套（详见 Bridge 内 W7 注释里的跨进程范围）。
@@ -36,10 +36,8 @@ def _ready_for_preview(bridge: Bridge, tmp_path, monkeypatch) -> dict:
     excel.write_bytes(b"x")
     bridge._config.excel_path = excel
     bridge._config.wps_enabled = True
-    bridge._config.wps_test_mode = True
-    bridge._config.wps_test_tables = {"东湖中餐": "F-TEST-1"}
-    bridge._config.wps_tables = {"东湖中餐": {"file_id": "F-PROD-1"}}
-    bridge._config.wps_production_tables = {"东湖中餐": {"file_id": "F-PROD-1"}}
+    bridge._config.wps_tables = {
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F-PROD-1"}}
     monkeypatch.setattr(bridge_module, "read_local_orders",
                         lambda path, log=None: {"东湖中餐": []})
 
@@ -181,27 +179,27 @@ def test_w7_preview_is_refused_while_upload_active(tmp_path, monkeypatch):
     assert "合成" not in str(conflict)
 
 
-def test_w7_check_copies_is_refused_while_upload_active(tmp_path, monkeypatch):
+def test_w7_search_tables_is_refused_while_upload_active(tmp_path, monkeypatch):
     bridge = _bridge(tmp_path)
     _ready_for_preview(bridge, tmp_path, monkeypatch)
     cloud_calls = {"n": 0}
 
-    class _CopyCli(_Cli):
-        def read_grid(self, *args, **kwargs):
+    class _SearchCli(_Cli):
+        def search_files(self, *args, **kwargs):
             cloud_calls["n"] += 1
-            return {}
+            return {"items": []}
 
-    monkeypatch.setattr(bridge, "_wps_cli", lambda: _CopyCli())
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _SearchCli())
     operation = _hold_upload(bridge)
     try:
-        got = bridge.wps_check_copies()
+        got = bridge.wps_search_tables("东湖")
     finally:
         bridge._operations.finish(operation, status="success")
 
     assert got["ok"] is False
     assert got["code"] == "operation_conflict"
     assert got["operation_id"] == operation.operation_id
-    assert cloud_calls["n"] == 0, "被拒时不得读云端"
+    assert cloud_calls["n"] == 0, "被拒时不得搜索云端"
 
 
 def test_w7_sss_day_orders_is_refused_while_upload_active(tmp_path, monkeypatch):
@@ -280,7 +278,7 @@ def test_w7_upload_still_wins_over_read_only_entries(tmp_path, monkeypatch):
     try:
         results = {
             "wps_preview": bridge.wps_preview(),
-            "wps_check_copies": bridge.wps_check_copies(),
+            "wps_search_tables": bridge.wps_search_tables("东湖"),
             "sss_day_orders": bridge.sss_day_orders(),
         }
     finally:
@@ -327,7 +325,7 @@ def test_w7_no_deadlock_when_read_entries_race_with_upload(tmp_path, monkeypatch
         started = time.monotonic()
         results = {
             "wps_preview": bridge.wps_preview(),
-            "wps_check_copies": bridge.wps_check_copies(),
+            "wps_search_tables": bridge.wps_search_tables("东湖"),
             "sss_day_orders": bridge.sss_day_orders(),
         }
         elapsed = time.monotonic() - started
@@ -347,32 +345,23 @@ def test_w7_no_deadlock_when_read_entries_race_with_upload(tmp_path, monkeypatch
     assert bridge.operation_status()["active"] is False
 
 
-def test_w7_read_entry_exception_never_leaks_the_slot(tmp_path, monkeypatch):
-    """只读入口抛异常时也必须释放占位：否则一次失败会把 Bridge 永久锁死。
-
-    实测反例（独立复核发现）：``wps_check_copies`` 的 ``effective_tables()``
-    异常在占位之后抛出，旧写法会让 ``operation_status().active`` 永远为 true，
-    之后订单/上传/恢复全部 ``operation_conflict``。
-    """
+def test_w7_search_entry_error_never_leaks_the_slot(tmp_path, monkeypatch):
+    """只读云入口失败时也必须释放占位：否则一次失败会把 Bridge 永久锁死。"""
     from app.wps.sync import WpsCloudError
 
-    def boom(_cfg):
-        raise WpsCloudError("目标表已过期")
+    class _BoomCli(_Cli):
+        def search_files(self, *args, **kwargs):
+            raise WpsCloudError("搜索失败")
 
     bridge = _bridge(tmp_path)
     _ready_for_preview(bridge, tmp_path, monkeypatch)
-    monkeypatch.setattr(bridge_module, "effective_tables", boom)
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _BoomCli())
 
-    try:
-        bridge.wps_check_copies()
-    except WpsCloudError:
-        pass  # 异常照旧向上抛（既有行为），但槽位必须已释放
-    else:  # pragma: no cover - 现有实现会抛
-        raise AssertionError("effective_tables 异常应继续向上抛")
+    got = bridge.wps_search_tables("东湖")
+    assert got["ok"] is False and "搜索失败" in got["reason"]
 
     status = bridge.operation_status()
     assert status["active"] is False, status
-    assert status["operations"][0]["status"] == "error"
     # 槽位没有泄漏：订单任务仍然起得来。
     reservation = bridge._operations.try_reserve("order", summary={"title": "订单"})
     assert reservation.granted
@@ -426,3 +415,21 @@ def test_w5_disabling_cloud_sync_invalidates_untouched_previews(
     assert got["code"] in ("preview_invalidated", "preview_not_found")
     assert got["written"] == 0
     assert captured["build_plan"] == 1, "作废的令牌不得再次建计划/写云端"
+
+
+def test_wps_search_tables_returns_cloud_items(tmp_path, monkeypatch):
+    bridge = _bridge(tmp_path)
+
+    class _SearchCli(_Cli):
+        def search_files(self, keyword, **kwargs):
+            assert keyword == "东湖"
+            return {"items": [{"id": "F1", "name": "东湖午餐9月.xlsx",
+                               "drive_id": "D1"}]}
+
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _SearchCli())
+    got = bridge.wps_search_tables(" 东湖 ")
+
+    assert got == {"ok": True, "reason": "",
+                   "items": [{"name": "东湖午餐9月.xlsx", "file_id": "F1",
+                              "drive_id": "D1"}]}
+    assert bridge.operation_status()["active"] is False

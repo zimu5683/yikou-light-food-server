@@ -38,7 +38,6 @@ import time
 import logging
 import webbrowser
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path as _Path
 from typing import Any, Mapping
@@ -81,8 +80,9 @@ from app.wps.sync import (REBUILD_CONFIRM_WORD, REBUILD_MIN_NOTE, AtomicWriteErr
                         salvage_ledger,
                         build_plan, build_rebuild, cli_call_count, effective_tables,
                         format_plan, format_rebuild, journal_path_for,
-                        ledger_loss_evidence, read_local_orders, summarize_plan,
-                        target_date_for, verify_rebuild, write_rebuild,
+                        ledger_loss_evidence, read_local_orders, search_result_items,
+                        summarize_plan, target_date_for, verify_effective_tables,
+                        verify_rebuild, write_rebuild,
                         recovery_status as _wps_recovery_status_contract,
                         resolve_pending_operation as _wps_resolve_pending_operation)
 from app.wps import android_runtime
@@ -115,19 +115,6 @@ DROPPABLE_EVENTS = frozenset({"log"})
 # 交互请求（decision/captcha）等待上限；到点后 worker 必须能退出，而不是永久阻塞。
 DEFAULT_INTERACTION_TIMEOUT_S = 300.0
 
-# 「核对副本」的并发度：每张子表要读 2 张云表，6 张子表串行时最多 12 次往返。
-# 并发只改变往返的重叠方式：**正常路径（含全部 5 种 status 与 WpsCloudError）
-# 的调用次数与参数完全不变**，因此不额外消耗云端每日额度；只有出现
-# ``WpsCloudError`` 之外的意外异常时，最坏会多发 workers-1 次调用（见下方分批
-# 提交的注释），串行版本则是 0 次。
-#
-# 为什么是 2 而不是 4：金山接口的 429002 表示「短时间频繁触发」，而
-# ``_TRANSIENT_HINTS`` 并不包含限流提示，`_run` 不会重试它 —— 一旦突发触发，
-# 该表就会从「已核对」变成「读不了」，属于可观测的行为偏差。取 2 只把瞬时速率
-# 翻倍（串行约 5 次/秒 → 并发约 10 次/秒），在明显提速与不制造突发之间取平衡；
-# 这也是项目里最保守的既有取值（app/ordering/sss.py 的验证码/登录轮询同样用 2）。
-WPS_COPY_CHECK_WORKERS = 2
-
 RETRY_CHOICES = [{"value": "retry", "label": "重试", "style": "primary"},
                  {"value": "skip", "label": "跳过", "style": "neutral"},
                  {"value": "stop", "label": "停止", "style": "danger"}]
@@ -142,7 +129,7 @@ _MODE_LABELS = {
     "install_update": "安装更新",
     # W7：只读云入口也占同一个槽位，冲突提示要说清是谁在跑。
     "wps_preview": "云文档预览",
-    "wps_check_copies": "云文档副本核对",
+    "wps_search_tables": "云表格搜索",
     "sss_day_orders": "云端当天名单读取",
     "wps_recovery_resolve": "旧任务恢复/退场",
     "wps_ledger_rebuild": "账本锚点重建",
@@ -501,16 +488,13 @@ class Bridge:
                 "sss_preflight": config.sss_preflight,
                 "sss_idempotency_field": config.sss_idempotency_field,
                 "wps_enabled": config.wps_enabled,
-                "wps_test_mode": config.wps_test_mode,
-                "wps_test_file_id": config.wps_test_file_id,
-                "wps_test_drive_id": config.wps_test_drive_id,
-                "wps_test_tables": dict(config.wps_test_tables),
                 "wps_drive_id": config.wps_drive_id,
                 "wps_cli_path": config.wps_cli_path,
                 "wps_tables": dict(config.wps_tables),
                 "wps_target_hour_start": config.wps_target_hour_start,
                 "wps_target_hour_end": config.wps_target_hour_end,
                 "wps_marker_enabled": config.wps_marker_enabled,
+                "wps_missing_date_fill_tables": list(config.wps_missing_date_fill_tables),
             },
             # 平台登录口令：整个服务只有一个使用者（本机/局域网令牌持有者），
             # 前端需要用它回填「订单处理 / 闪时送下单」的密码框。
@@ -1963,7 +1947,7 @@ class Bridge:
         return KdocsCli(self._config.wps_cli_path or None)
 
     def _wps_effective_tables(self) -> dict[str, dict[str, str]]:
-        """返回实际写入目标，并拒绝过期或越权目标（实现在 wps_cloud.effective_tables）。"""
+        """返回实际写入目标（实现在 wps_cloud.effective_tables）。"""
         return effective_tables(self._config)
 
     def save_wps_config(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1981,19 +1965,10 @@ class Bridge:
                 # preview_id 仍能真的写云端。
                 self._previews.invalidate_all("preview_invalidated")
                 self._reupload_checks.invalidate_all("check_invalidated")
-        if "test_mode" in payload:
-            cfg.wps_test_mode = bool(payload.get("test_mode"))
         if "cli_path" in payload:
             cfg.wps_cli_path = str(payload.get("cli_path") or "").strip()
         if "drive_id" in payload:
             cfg.wps_drive_id = str(payload.get("drive_id") or "").strip()
-        if "test_file_id" in payload:
-            cfg.wps_test_file_id = str(payload.get("test_file_id") or "").strip()
-        if "test_drive_id" in payload:
-            cfg.wps_test_drive_id = str(payload.get("test_drive_id") or "").strip()
-        if "test_tables" in payload:
-            from app.core.config import normalize_wps_test_tables
-            cfg.wps_test_tables = normalize_wps_test_tables(payload.get("test_tables"))
         if "marker_enabled" in payload:
             cfg.wps_marker_enabled = bool(payload.get("marker_enabled"))
         if "sort_enabled" in payload:
@@ -2004,6 +1979,11 @@ class Bridge:
             # （原实现以出厂默认为底，会把用户自定义的表 ID/地址顺序静默重置。）
             cfg.wps_address_order = normalize_wps_address_order(
                 payload.get("address_order"), base=cfg.wps_address_order)
+        if "missing_date_fill_tables" in payload:
+            from app.core.config import normalize_wps_missing_date_fill_tables
+            cfg.wps_missing_date_fill_tables = normalize_wps_missing_date_fill_tables(
+                payload.get("missing_date_fill_tables"),
+                base=cfg.wps_missing_date_fill_tables)
         if "tables" in payload:
             from app.core.config import normalize_wps_tables
             cfg.wps_tables = normalize_wps_tables(
@@ -2012,29 +1992,11 @@ class Bridge:
             cfg.save()
         except OSError:
             return {"ok": False, "reason": "write_failed"}
-        # 补传令牌绑定写入目标/测试模式/排序/地址顺序等配置：任何一项变化都让
+        # 补传令牌绑定写入目标/排序/地址顺序等配置：任何一项变化都让
         # 已签发的核对令牌立刻失效，避免用旧核对结果去写新目标。
         if any(key in payload for key in self._REUPLOAD_MUTABLE_CONFIG_KEYS):
             self._reupload_checks.invalidate_all("check_invalidated")
         return {"ok": True}
-
-    def restore_wps_production_tables(self) -> dict[str, Any]:
-        """把写入目标切回正式排单表（配置里的备份 ID）。"""
-        conflict = self._reject_if_operation_active("切换正式排单表")
-        if conflict is not None:
-            return conflict
-        backup = self._config.wps_production_tables or {}
-        if not backup:
-            return {"ok": False, "reason": "没有保存正式表备份"}
-        from app.core.config import normalize_wps_tables
-        self._config.wps_tables = normalize_wps_tables(backup, base=backup)
-        try:
-            self._config.save()
-        except OSError:
-            return {"ok": False, "reason": "写入配置失败"}
-        self.log("[云同步] 写入目标已切回正式排单表", "WARN")
-        return {"ok": True, "tables": {k: v.get("file_id", "")
-                                       for k, v in self._config.wps_tables.items()}}
 
     def wps_status(self) -> dict[str, Any]:
         """返回云同步的当前状态（不联网、不写任何东西）。"""
@@ -2042,7 +2004,6 @@ class Bridge:
         status: dict[str, Any] = {
             "ok": True,
             "enabled": bool(cfg.wps_enabled),
-            "test_mode": bool(cfg.wps_test_mode),
             "cli_path": "",
             "cli_found": False,
             "authenticated": False,
@@ -2052,6 +2013,7 @@ class Bridge:
             "tables": [],
             "marker_enabled": bool(cfg.wps_marker_enabled),
             "sort_enabled": bool(cfg.wps_sort_enabled),
+            "missing_date_fill_tables": list(cfg.wps_missing_date_fill_tables),
             "address_order": {sheet: list(order)
                               for sheet, order in (cfg.wps_address_order or {}).items()},
             # 出厂默认顺序（界面「恢复默认」用；避免前后端各写一份）
@@ -2082,45 +2044,67 @@ class Bridge:
             # 损坏/不可读账本必须失败关闭；状态入口也不能 500。
             status["ok"] = False
             status["reason"] = str(view.get("error") or "本地账本不可用")
+        mapping_error = ""
         try:
             effective = self._wps_effective_tables()
         except WpsCloudError as exc:
-            status["reason"] = str(exc)
+            mapping_error = str(exc)
+            status["reason"] = mapping_error
             effective = {}
+        status["mapping_error"] = mapping_error
         for sheet, conf in cfg.wps_tables.items():
-            file_id = effective.get(sheet, {}).get("file_id", "")
+            file_id = conf.get("file_id", "")
             entry = {
                 "sheet": sheet,
-                "file_id": conf.get("file_id", ""),
-                "effective_file_id": file_id,
+                "name": conf.get("name", ""),
+                "drive_id": conf.get("drive_id", ""),
+                "file_id": file_id,
+                "effective_file_id": effective.get(sheet, {}).get("file_id", ""),
                 "last_sync": "",
                 "last_people": 0,
             }
             summary = (ledger.batch_summary(target.isoformat(), file_id)
-                       if ledger is not None else None)
+                       if ledger is not None and file_id else None)
             if summary:
                 entry["last_sync"] = summary["synced_at"]
                 entry["last_people"] = summary["people"]
             status["tables"].append(entry)
-        for entry, conf in zip(status["tables"], cfg.wps_tables.values()):
-            entry["file_id"] = conf.get("file_id", "")
-        status["test_file_id"] = cfg.wps_test_file_id
-        status["test_tables"] = dict(cfg.wps_test_tables)
-        production_ids = {v.get("file_id", "") for v in (cfg.wps_production_tables or {}).values()}
-        # 用**实际生效**的目标判断，而不是 cfg.wps_tables ——
-        # 测试模式下生效目标是 cfg.wps_test_tables（副本）；拿 wps_tables
-        # （可能是正式表 ID）去比，会把"正在写副本"误报成"正在写正式表"。
-        try:
-            effective_ids = {c.get("file_id", "")
-                             for c in self._wps_effective_tables().values()}
-        except WpsCloudError:
-            effective_ids = {c.get("file_id", "") for c in cfg.wps_tables.values()}
-        status["writing_test_copies"] = bool(effective_ids) and not (effective_ids & production_ids)
+        effective_ids = {c.get("file_id", "") for c in effective.values()}
         status["effective_targets"] = sorted(fid for fid in effective_ids if fid)
-        status["production_tables"] = {k: v.get("file_id", "")
-                                       for k, v in (cfg.wps_production_tables or {}).items()}
         status["state_path"] = str(view.get("path") or "")
         return status
+
+    def wps_search_tables(self, keyword: str = "") -> dict[str, Any]:
+        """按关键词搜索云端表格（只读、带统一互斥占位），供设置卡片选择目标表。"""
+        text = str(keyword or "").strip()
+        if not text:
+            return {"ok": False, "items": [], "reason": "请输入要搜索的云端表格名称关键词"}
+        operation, conflict = self._begin_cloud_read(
+            "wps_search_tables", "搜索云端表格", "搜索云端表格")
+        if conflict is not None:
+            result = self._cloud_read_conflict(conflict)
+            result["items"] = []
+            return result
+        try:
+            cli = self._wps_cli()
+            if not cli.authenticated():
+                result = {"ok": False, "items": [],
+                          "reason": "尚未授权云文档，请先完成授权",
+                          "next_action": "点击「去授权」后重试"}
+            else:
+                data = cli.search_files(text)
+                result = {"ok": True, "items": search_result_items(data),
+                          "reason": ""}
+        except WpsCloudError as exc:
+            result = {"ok": False, "items": [], "reason": str(exc),
+                      "next_action": "检查授权/网络后重试"}
+        except Exception as exc:  # noqa: BLE001 - 搜索失败不抛给前端
+            logger.exception("wps_search_tables failed")
+            result = {"ok": False, "items": [],
+                      "reason": f"{type(exc).__name__}: {exc}",
+                      "next_action": "查看日志后重试"}
+        self._finish_cloud_read(operation, result, title="搜索云端表格")
+        return result
 
     # ------------------------------------------------------------------
     # WPS 只读恢复：Bridge 侧白名单 DTO，不透明透传 B 的字段
@@ -2884,23 +2868,20 @@ class Bridge:
             "local_sha256": str(local_sha256 or ""),
             "target_date": target.isoformat(),
             "run_date": _dt.date.today().isoformat(),
-            "test_mode": bool(cfg.wps_test_mode),
             "wps_enabled": bool(cfg.wps_enabled),
             "wps_target_hour_start": int(cfg.wps_target_hour_start),
             "wps_target_hour_end": int(cfg.wps_target_hour_end),
             "marker_enabled": bool(cfg.wps_marker_enabled),
             "sort_enabled": bool(cfg.wps_sort_enabled),
+            "missing_date_fill_tables": [
+                str(sheet) for sheet in (cfg.wps_missing_date_fill_tables or [])
+            ],
             "address_order": {
                 str(sheet): [str(item) for item in (order or [])]
                 for sheet, order in (cfg.wps_address_order or {}).items()
             },
             "tables": self._wps_string_tables(tables),
             "wps_tables": self._wps_string_tables(cfg.wps_tables),
-            "wps_test_tables": {
-                str(sheet): str(file_id)
-                for sheet, file_id in (cfg.wps_test_tables or {}).items()
-            },
-            "wps_production_tables": self._wps_string_tables(cfg.wps_production_tables),
         }
 
     # ------------------------------------------------------------------
@@ -3259,11 +3240,12 @@ class Bridge:
         except WpsCloudError as exc:
             return None, self._wps_reject(
                 "effective_tables_error", str(exc),
-                "检查测试模式/目标表配置后重试", proven_no_write=True)
+                "检查「上传表格对应关系」后重试", proven_no_write=True)
         if not tables:
             return None, self._wps_reject(
-                "missing_tables", "测试模式未配置测试文件 id",
-                "配置测试文件或关闭测试模式后重试", proven_no_write=True)
+                "missing_tables", "尚未配置任何云端表格对应关系",
+                "在「上传表格对应关系」中搜索并选择云端表格后重试",
+                proven_no_write=True)
         target = target_date_for(start_hour=cfg.wps_target_hour_start,
                                  end_hour=cfg.wps_target_hour_end)
         try:
@@ -3332,6 +3314,14 @@ class Bridge:
                 return None, self._wps_reject(
                     "unauthenticated", "尚未授权云文档，请先点击「去授权」",
                     "点击「去授权」后重新预览", proven_no_write=True)
+            # 目标表名称 + file_id 必须与云端当前信息一致：改名/删除/换表都拒绝。
+            try:
+                verify_effective_tables(cli, bundle["tables"])
+            except WpsCloudError as exc:
+                return None, self._wps_reject(
+                    "effective_tables_error", str(exc),
+                    "请在「上传表格对应关系」中重新搜索选择云端表格后重新预览",
+                    proven_no_write=True)
             # 构建前后各校验一次本地文件；文件读取期间被写就拒绝，避免计划与指纹错配。
             if sha256_file(cfg.excel_path) != bundle["local_sha256"]:
                 return None, self._wps_reject(
@@ -3362,10 +3352,11 @@ class Bridge:
             plans = build_plan(
                 cli, local_orders=local, tables=bundle["tables"],
                 target=bundle["target"], ledger=ledger,
-                marker_enabled=bool(cfg.wps_marker_enabled) and not bool(cfg.wps_test_mode),
+                marker_enabled=bool(cfg.wps_marker_enabled),
                 run_date=_dt.date.today(),
                 address_order=cfg.wps_address_order,
                 sort_enabled=cfg.wps_sort_enabled,
+                fill_missing_date_sheets=cfg.wps_missing_date_fill_tables,
                 log=self.log)
             bundle["cli"] = cli
             bundle["plan_elapsed"] = round(time.perf_counter() - plan_started, 1)
@@ -3446,6 +3437,42 @@ class Bridge:
             for warning in item.get("warnings") or []:
                 warnings.append(f"{sheet}：{warning}" if sheet else str(warning))
         return warnings
+
+    @staticmethod
+    def _wps_missing_date_fill(plans: Any) -> dict[str, Any] | None:
+        """汇总「云端没有目标日期列、只补齐资料不写 1」的表，供前后端说明。"""
+        tables: list[dict[str, Any]] = []
+        for plan in plans or ():
+            if not getattr(plan, "target_missing", False):
+                continue
+            changes = list(getattr(plan, "changes", None) or ())
+            if not changes:
+                continue
+            write_rows = sum(1 for change in changes
+                             if bool(getattr(change, "needs_write", False)))
+            new_rows = sum(1 for change in changes
+                           if str(getattr(change, "kind", "") or "") == "new")
+            tables.append({
+                "sheet": str(getattr(plan, "sheet", "") or ""),
+                "rows": len(changes),
+                "write_rows": write_rows,
+                "new_rows": new_rows,
+            })
+        if not tables:
+            return None
+        detail = "、".join(f"{item['sheet']}（{item['rows']} 行）" for item in tables)
+        message = (
+            f"以下表云端没有目标日期列：{detail}。处理方式：补齐/更新姓名、地址、电话、"
+            f"类型、餐种、总餐次与公式（已出餐/剩余餐仍按其它日期列计算），"
+            f"不写日期 1，也不新建日期列；如需当天送餐/下单，请协作者先在云端"
+            f"添加当天日期列并标 1。")
+        return {
+            "sheets": [item["sheet"] for item in tables],
+            "tables": tables,
+            "rows": sum(item["rows"] for item in tables),
+            "write_rows": sum(item["write_rows"] for item in tables),
+            "message": message,
+        }
 
     @staticmethod
     def _wps_context_changes(old: dict[str, Any],
@@ -3796,7 +3823,6 @@ class Bridge:
             "ledger_write": False,
             "next_action": "wps_ledger_rebuild(confirm='rebuild')",
             "target_date": proposal.target_date,
-            "test_mode": bool(bundle["config"].wps_test_mode),
             "ledger_state": str(bundle.get("ledger_state") or ""),
             "ledger_lost": bool((bundle.get("ledger_loss") or {}).get("lost")),
             "ledger_path": str(bundle.get("ledger_path") or ""),
@@ -3953,7 +3979,7 @@ class Bridge:
         """只读云端，生成结构化预览并发放 10 分钟一次性上传令牌。
 
         不写云端、不动账本；成功结果的 ``preview_id`` 必须原样传给
-        :meth:`wps_upload`。其他旧字段（text/summary/target_date/test_mode）保留。
+        :meth:`wps_upload`。其他旧字段（text/summary/target_date）保留。
 
         ``wps_enabled=False`` 时服务端直接拒绝（W5）：这不是前端隐藏按钮的问题，
         任何客户端直调接口都不允许读云。
@@ -4041,7 +4067,7 @@ class Bridge:
             "tables": tables,
             "blocked": blocked,
             "warnings": warnings,
-            "test_mode": bool(bundle["config"].wps_test_mode),
+            "missing_date_fill": self._wps_missing_date_fill(plans),
             # 账本可用性随预览一起返回：界面据此提示"这些行可能是首次同步，
             # 也可能账本丢过"，而不是只让人自己去比云端总餐次。
             "ledger_state": str(bundle.get("ledger_state") or ""),
@@ -4196,7 +4222,7 @@ class Bridge:
                      "planned_summary": planned_summary},
             next_action="等待云端写入与回读校验完成")
         self.log(f"[云同步] 目标日期 {bundle['target'].isoformat()}，"
-                 f"{'测试模式（只写测试文件）' if cfg.wps_test_mode else '正式模式'}"
+                 f"写入目标 {len(bundle.get('tables') or {})} 张表"
                  + ("；按地址顺序重排整表" if cfg.wps_sort_enabled else "；已关闭排序"))
         summary = summarize_plan(plans)
         apply_started = time.perf_counter()
@@ -4213,7 +4239,7 @@ class Bridge:
                 bundle["ledger"] = ledger
             result = apply_plan(
                 cli, plans, ledger=ledger,
-                marker_enabled=bool(cfg.wps_marker_enabled) and not bool(cfg.wps_test_mode),
+                marker_enabled=bool(cfg.wps_marker_enabled),
                 log=self.log)
             # 同建计划：调用次数 + 进程启动次数一起报；替身没有 process_count 时保持旧文案。
             calls = cli_call_count(cli)
@@ -4520,140 +4546,12 @@ class Bridge:
             "tables": fresh_tables,
             "blocked": blocked,
             "warnings": self._wps_warning_list(fresh_tables),
-            "test_mode": bool(cfg.wps_test_mode),
+            "missing_date_fill": self._wps_missing_date_fill(plans),
             # 兼容旧调用方：summary_stats 仍是“计划摘要”，带 kind="plan" 标注。
             "summary_stats": planned_summary,
         }
         payload["uncertain"] = bool(uncertain)
         return payload
-
-    def wps_check_copies(self) -> dict[str, Any]:
-        """核对"当前写入目标"与正式表是否结构一致（只读）。
-
-        测试副本是**静态快照**：只要协作者/用户在 WPS 里改了正式表，
-        副本就会过时，测试结果就不能代表线上真实情况。这个检查用来提前发现。
-
-        W7：它会读云端（最多 6 张表），必须与上传/任务统一互斥，否则上传进行中
-        再跑一次核对会烧掉金山当日额度、并给出“上传中途”的过时快照。
-        """
-        operation, conflict = self._begin_cloud_read(
-            "wps_check_copies", "核对云文档副本", "核对云文档副本")
-        if conflict is not None:
-            return {"ok": False, "reason": str(conflict.get("reason") or "busy"),
-                    "status": str(conflict.get("status") or "rejected"),
-                    "code": str(conflict.get("code") or "operation_conflict"),
-                    "operation_id": str(conflict.get("operation_id") or ""),
-                    "message": str(conflict.get("message") or ""),
-                    "next_action": str(conflict.get("next_action") or "")}
-        try:
-            result = self._wps_check_copies_impl()
-        except BaseException:
-            # 关键：``_wps_check_copies_impl`` 允许抛出（``_wps_effective_tables``
-            # 异常与非 WpsCloudError 异常都有回归测试钉住），但占位必须先释放，
-            # 否则一次失败会让 Bridge 永久锁死。
-            self._finish_cloud_read(operation, {"ok": False, "status": "error",
-                                                "code": "unexpected"},
-                                    title="核对云文档副本")
-            raise
-        self._finish_cloud_read(operation, result, title="核对云文档副本")
-        return result
-
-    def _wps_check_copies_impl(self) -> dict[str, Any]:
-        cfg = self._config
-        active = self._wps_effective_tables()
-        production = cfg.wps_production_tables or {}
-        try:
-            cli = self._wps_cli()
-
-            def people(file_id: str) -> dict[tuple[str, str], int]:
-                """{（姓名, 电话）: 行号} —— 按人比对，而不是按行序。
-
-                行序会因删行/重排变化，但"谁在里面"才是重点，因此用姓名+电话做键；
-                顺序差异不算问题。
-                """
-                grid = cli.read_grid(file_id, 1, 2, 300, 0, 2)
-                rows: dict[int, dict[int, str]] = {}
-                for (r, c), v in grid.items():
-                    rows.setdefault(r, {})[c] = str(v).strip()
-                return {(row.get(0, ""), row.get(2, "")): r + 1
-                        for r, row in rows.items() if r >= 2 and row.get(0)}
-
-            def probe(sheet: str, conf: dict[str, str]) -> dict[str, Any]:
-                """核对单个子表（只读）。
-
-                只读写自己的局部变量，不碰 ``self`` 的任何可变状态，因此可以安全地
-                放进工作线程并发执行；结果与串行版本逐字段一致。
-                """
-                file_id = conf.get("file_id", "")
-                prod_id = (production.get(sheet) or {}).get("file_id", "")
-                item: dict[str, Any] = {"sheet": sheet, "file_id": file_id,
-                                        "production_id": prod_id}
-                try:
-                    active_people = people(file_id)
-                except WpsCloudError as exc:
-                    item.update(status="unreadable", reason=str(exc)[:120])
-                    return item
-                item["rows"] = len(active_people)
-                if not prod_id or prod_id == file_id:
-                    # 写入目标就是正式表本身（未使用副本），无需比对。
-                    item.update(status="same_as_production")
-                    return item
-                try:
-                    prod_people = people(prod_id)
-                except WpsCloudError as exc:
-                    item.update(status="production_unreadable", reason=str(exc)[:120])
-                    return item
-                item["production_rows"] = len(prod_people)
-                if set(active_people) == set(prod_people):
-                    item.update(status="aligned")
-                else:
-                    prod_names = {k[0] for k in prod_people}
-                    active_names = {k[0] for k in active_people}
-                    missing = sorted(prod_names - active_names)
-                    extra = sorted(active_names - prod_names)
-                    if not missing and not extra:
-                        # 姓名一致、只是电话不同
-                        item.update(status="drifted", phone_mismatch=True)
-                    else:
-                        item.update(status="drifted", missing=missing[:10],
-                                    extra=extra[:10])
-                return item
-
-            items = list(active.items())
-            results: list[dict[str, Any]] = []
-            if len(items) <= 1:
-                # 单张表没有可重叠的往返，直接顺序执行，省掉线程池开销。
-                results = [probe(sheet, conf) for sheet, conf in items]
-            else:
-                # ``Executor.map`` 按**提交顺序**产出结果，因此 tables/drifted
-                # 的顺序与串行版本完全一致，前端展示不受影响。
-                #
-                # 分批提交而不是一次提交全部：``probe`` 只把 ``WpsCloudError``
-                # 转成状态，其他意外异常会向上抛。若一次提交全部，抛错时已经
-                # 发出去的调用收不回来（``cancel()`` 只能取消尚未开始的任务），
-                # 最多会白耗 n-1 次云端调用；分批后最多只多耗 workers-1 次，
-                # 更贴近串行版本「出错即停」的行为。
-                workers = max(1, min(WPS_COPY_CHECK_WORKERS, len(items)))
-                with ThreadPoolExecutor(
-                    max_workers=workers,
-                    thread_name_prefix="wps-copy-check",
-                ) as pool:
-                    for start in range(0, len(items), workers):
-                        batch = items[start:start + workers]
-                        results.extend(pool.map(lambda pair: probe(*pair), batch))
-        except WpsCloudError as exc:
-            return {"ok": False, "reason": str(exc)}
-
-        drifted = [r["sheet"] for r in results if r["status"] == "drifted"]
-        for item in results:
-            if item["status"] == "drifted":
-                self.log(f"[云同步] 副本已过时：{item['sheet']}"
-                         f"（正式 {item.get('production_rows')} 人 / 副本 {item.get('rows')} 人）",
-                         "WARN")
-        if drifted:
-            self.log(f"[云同步] 建议重新同步副本：{'、'.join(drifted)}", "WARN")
-        return {"ok": True, "drifted": drifted, "tables": results,
-                "all_aligned": not drifted}
 
     # ------------------------------------------------------------------
     # 「核对并补传」：上传后选表只读核对云端缺失订单，确认后只补缺失部分
@@ -4664,9 +4562,8 @@ class Bridge:
     # ------------------------------------------------------------------
     #: 这些配置变化会让已签发的补传核对令牌全部失效（令牌绑定写入目标）。
     _REUPLOAD_MUTABLE_CONFIG_KEYS = frozenset({
-        "enabled", "test_mode", "cli_path", "drive_id", "test_file_id",
-        "test_drive_id", "test_tables", "marker_enabled", "sort_enabled",
-        "address_order", "tables",
+        "enabled", "cli_path", "drive_id", "marker_enabled", "sort_enabled",
+        "address_order", "tables", "missing_date_fill_tables",
     })
 
     @staticmethod
@@ -4768,13 +4665,20 @@ class Bridge:
         except WpsCloudError as exc:
             return self._wps_reject(
                 "effective_tables_error", str(exc),
-                "检查测试模式/目标表配置后重试", proven_no_write=True), {}
+                "检查云端表格映射配置后重试", proven_no_write=True), {}
         try:
             cli = self._wps_cli()
             if not cli.authenticated():
                 return self._wps_reject(
                     "unauthenticated", "尚未授权云文档，请先点击「去授权」",
                     "点击「去授权」后重新核对", proven_no_write=True), {}
+            try:
+                verify_effective_tables(cli, tables)
+            except WpsCloudError as exc:
+                return self._wps_reject(
+                    "effective_tables_error", str(exc),
+                    "请在「上传表格对应关系」中重新搜索选择云端表格后重新核对",
+                    proven_no_write=True), {}
             try:
                 journal = SyncJournal(journal_path_for(ledger.path))
             except Exception as exc:  # noqa: BLE001
@@ -4829,7 +4733,6 @@ class Bridge:
             "ok": True,
             "reason": "",
             "code": "",
-            "test_mode": bool(cfg.wps_test_mode),
             "context_fingerprint": context_fp,
             "plan_fingerprint": fingerprint,
             "fingerprint": {"context": context_fp, "plan": fingerprint},
@@ -5149,7 +5052,6 @@ class Bridge:
             "executor_operation_id": "",
             "check_id": check_id,
             "target_date": str(selected_payload.get("target_date") or ""),
-            "test_mode": bool(self._config.wps_test_mode),
             "planned_summary": planned_summary,
             "execution_summary": execution_summary,
             "summary": execution_summary,
@@ -5239,7 +5141,6 @@ class Bridge:
             "executor_operation_id": str(raw.get("operation_id") or ""),
             "check_id": check_id,
             "target_date": target_date,
-            "test_mode": bool(self._config.wps_test_mode),
             "planned_summary": planned_summary,
             "execution_summary": execution_summary,
             "summary": execution_summary,

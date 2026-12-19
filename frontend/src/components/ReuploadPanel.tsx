@@ -267,7 +267,7 @@ export function ReuploadPanel({ disabled = false, logReveal }: { disabled?: bool
         details={check ? (
           <div className="space-y-1 text-[11px]">
             <p>目标日期：{check.target_date || '—'}</p>
-            <p>写入目标：{check.test_mode ? '测试副本' : '正式目标'}</p>
+            <p>写入目标：云端表格</p>
             {(check.tables ?? [])
               .filter((table) => selected.includes(table.sheet))
               .map((table) => (
@@ -282,10 +282,10 @@ export function ReuploadPanel({ disabled = false, logReveal }: { disabled?: bool
               ))}
           </div>
         ) : null}
-        acknowledge="我确认只补缺失的格子，并已核对目标日期与测试/正式目标"
+        acknowledge="我确认只补缺失的格子，并已核对目标日期与目标表格"
         confirmLabel="确认补传"
         busy={phase === 'uploading'}
-        danger={check?.test_mode !== true}
+        danger
         onConfirm={performUpload}
       />
     </section>

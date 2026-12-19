@@ -86,7 +86,6 @@ test('B1：无后端演示流程仍可用（有版本、有目标网址、操作
   // 演示需要的非敏感默认值仍在（避免为了脱敏把演示弄空）。
   assert.equal(state.config.sss_order_source, 'wps')
   assert.equal(state.config.sss_dry_run, true)
-  assert.equal(state.config.wps_test_mode, true)
   // 空闲操作：演示不会一进来就显示"执行中"。
   assert.equal(state.operation.active, false)
   assert.equal(state.operation.status, 'idle')

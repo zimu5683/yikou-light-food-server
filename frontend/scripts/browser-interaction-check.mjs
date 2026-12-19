@@ -220,13 +220,9 @@ function syntheticConfig() {
     sss_preflight: false,
     sss_idempotency_field: '',
     wps_enabled: true,
-    wps_test_mode: true,
-    wps_test_file_id: 'FTEST',
-    wps_test_drive_id: '',
     wps_drive_id: '',
     wps_cli_path: '/tmp/synthetic-kdocs-cli',
-    wps_tables: { 东湖中餐: { file_id: 'F1' } },
-    wps_test_tables: {},
+    wps_tables: { 东湖中餐: { name: '东湖午餐9月.xlsx', file_id: 'F1' } },
     wps_target_hour_start: 20,
     wps_target_hour_end: 10,
     wps_marker_enabled: true,
@@ -327,8 +323,8 @@ function syntheticPreview(overrides = {}) {
     expires_in: 540, ttl_seconds: 600,
     local_sha256: 'aaaaaaaa', context_fingerprint: 'ctx-mock', plan_fingerprint: 'plan-mock',
     fingerprint: { local_sha256: 'aaaaaaaa', context: 'ctx-mock', plan: 'plan-mock' },
-    target_tables: { 东湖中餐: { file_id: 'FTEST' } },
-    target_date: '2026-09-20', test_mode: true,
+    target_tables: { 东湖中餐: { name: '东湖午餐9月.xlsx', file_id: 'F1' } },
+    target_date: '2026-09-20',
     tables: [{
       sheet: '东湖中餐', file_id: 'F1', drive_id: '', target_date: '2026-09-20',
       target_col: 3, target_header: '2026-09-20', weekday_number: 6,
@@ -511,13 +507,14 @@ function createMockServer() {
       }
       case 'wps_status': {
         const respond = () => json(res, {
-          ok: true, reason: '', enabled: true, test_mode: true,
+          ok: true, reason: '', mapping_error: '', enabled: true,
           cli_path: mock.wpsStatusCliPath, cli_found: true, authenticated: true,
           target_date: '2026-09-20', weekday_number: 6,
           excel_path: '/tmp/synthetic-order.xlsx', marker_enabled: true,
           sort_enabled: true, address_order: mock.wpsStatusAddressOrder, address_order_defaults: {},
-          writing_test_copies: true, production_tables: {}, state_path: '/tmp/synthetic-ledger.json',
-          tables: [{ sheet: '东湖中餐', file_id: 'F1', effective_file_id: 'FTEST', last_sync: '', last_people: 0 }],
+          state_path: '/tmp/synthetic-ledger.json',
+          tables: [{ sheet: '东湖中餐', name: '东湖午餐9月.xlsx', drive_id: '', file_id: 'F1',
+            effective_file_id: 'F1', last_sync: '', last_people: 0 }],
         })
         if (mock.wpsStatusDelay > 0) setTimeout(respond, mock.wpsStatusDelay)
         else respond()
@@ -568,10 +565,10 @@ function createMockServer() {
           summary: {}, stats: {}, operation_id: '', preview_id: '', created_at: '', expires_at: '',
           expires_in: 0, ttl_seconds: 0, local_sha256: '', context_fingerprint: '', plan_fingerprint: '',
           fingerprint: { local_sha256: '', context: '', plan: '' }, target_tables: {},
-          target_date: '', test_mode: true, tables: [], blocked: [], warnings: [],
+          target_date: '', tables: [], blocked: [], warnings: [],
         })
-      case 'wps_check_copies':
-        return json(res, { ok: true, drifted: [], all_aligned: true, tables: [] })
+      case 'wps_search_tables':
+        return json(res, { ok: true, items: [{ name: '东湖午餐9月.xlsx', file_id: 'F1' }], reason: '' })
       case 'save_order_config':
       case 'save_sss_config':
       case 'save_wps_config': {

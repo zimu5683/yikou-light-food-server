@@ -47,9 +47,7 @@ export function TitleBar() {
       return { label: '正式下单', tone: 'text-destructive' }
     }
     if (mode === 'cloud') {
-      return config?.wps_test_mode
-        ? { label: '写入测试副本', tone: 'text-success' }
-        : { label: '写入正式目标', tone: 'text-destructive' }
+      return { label: '写入云端表格', tone: 'text-destructive' }
     }
     return { label: '读写排单表', tone: 'text-warning' }
   })()

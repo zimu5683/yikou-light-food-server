@@ -94,6 +94,7 @@ def _change_to_dict(change: Any) -> dict[str, Any]:
         "total_before", "total_after", "target_ok", "target_occupied",
         "address", "meal_type", "meal_kind", "detail", "fill_type", "fill_kind",
         "fill_formula", "insert_row", "local_meals", "ledger_prev",
+        "target_missing",
     ):
         out[name] = _get(change, name)
     out["local_rows"] = list(_get(change, "local_rows", ()) or ())
@@ -134,6 +135,7 @@ def _plan_to_dict(plan: Any) -> dict[str, Any]:
         "target_date": target_date.isoformat() if hasattr(target_date, "isoformat") else str(target_date or ""),
         "target_col": _get(plan, "target_col", 0),
         "target_header": str(_get(plan, "target_header", "") or ""),
+        "target_missing": bool(_get(plan, "target_missing", False)),
         "weekday_number": _get(plan, "weekday_number", 0),
         "append_row": _get(plan, "append_row", 0),
         "last_data_row": _get(plan, "last_data_row", 0),

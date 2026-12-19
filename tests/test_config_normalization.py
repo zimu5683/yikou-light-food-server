@@ -16,14 +16,11 @@ from __future__ import annotations
 
 import pytest
 
-from app.core.config import (DEFAULT_ADDRESS_ORDER, DEFAULT_WPS_PRODUCTION_TABLES,
-                        MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, clamp_split_ratio,
-                        default_wps_address_order, default_wps_production_tables,
-                        default_wps_tables, normalize_wps_address_order,
-                        normalize_wps_production_tables, normalize_wps_tables,
-                        normalize_wps_test_tables)
+from app.core.config import (DEFAULT_ADDRESS_ORDER, MAX_SPLIT_RATIO,
+                        MIN_SPLIT_RATIO, WPS_LOCAL_SHEETS, clamp_split_ratio,
+                        default_wps_address_order, default_wps_tables,
+                        normalize_wps_address_order, normalize_wps_tables)
 from app.ordering.cloud_import import address_group, normalise_phone, should_skip_address
-from app.core import config as config_module
 
 FALLBACK_RATIO = 0.38
 
@@ -54,20 +51,14 @@ def test_default_address_order_returns_independent_lists():
     assert "注入的地址" not in DEFAULT_ADDRESS_ORDER["东湖中餐"]
 
 
-def test_default_production_tables_return_independent_copies():
-    first = default_wps_production_tables()
-    first["东湖中餐"]["file_id"] = "篡改"
-    assert default_wps_production_tables()["东湖中餐"]["file_id"] != "篡改"
-    assert DEFAULT_WPS_PRODUCTION_TABLES["东湖中餐"]["file_id"] != "篡改"
-
-
 def test_hangdian_lunch_has_a_cloud_table_and_a_default_address_order():
     """杭电信工：午餐登记了协作者云端表；晚餐还没开放，只留地址顺序。"""
     tables = default_wps_tables()
+    assert tables["杭电午餐"]["name"] == "杭电午餐9月.xlsx"
     assert tables["杭电午餐"]["file_id"] == "bDV7kDE3nxMmpbLBEXvL1xeYd5SMMSTRn"
     assert "杭电晚餐" not in tables
-    assert default_wps_production_tables()["杭电午餐"]["file_id"] == (
-        "bDV7kDE3nxMmpbLBEXvL1xeYd5SMMSTRn")
+    assert tables["东湖中餐"]["name"] == "东湖午餐9月.xlsx"
+    assert tables["衣锦中餐"]["name"] == "校门口午餐9月.xlsx"
 
     order = default_wps_address_order()
     assert order["杭电午餐"] == ["北门", "东门", "西区"]
@@ -75,7 +66,7 @@ def test_hangdian_lunch_has_a_cloud_table_and_a_default_address_order():
 
 
 # ----------------------------------------------------------------------
-# normalize_wps_tables：决定「同步哪几张表」
+# normalize_wps_tables：决定「同步哪几张表」与「映射名称 + file_id」
 # ----------------------------------------------------------------------
 def test_normalize_wps_tables_falls_back_to_base_for_non_dict():
     result = normalize_wps_tables(None)
@@ -84,68 +75,67 @@ def test_normalize_wps_tables_falls_back_to_base_for_non_dict():
     assert normalize_wps_tables([1, 2, 3]) == default_wps_tables()
 
 
-def test_normalize_wps_tables_accepts_plain_string_entry():
+def test_normalize_wps_tables_accepts_plain_string_entry_and_drops_old_name():
     result = normalize_wps_tables({"东湖中餐": "  NEW_ID  "})
     assert result["东湖中餐"]["file_id"] == "NEW_ID"
+    # 换了 file_id 旧名称不再可信 → 清空，界面提示重新选择。
+    assert result["东湖中餐"]["name"] == ""
 
 
-def test_normalize_wps_tables_accepts_dict_entry_with_drive_id():
-    result = normalize_wps_tables(
-        {"东湖中餐": {"file_id": "F1", "drive_id": "D1"}})
-    assert result["东湖中餐"] == {"file_id": "F1", "drive_id": "D1"}
+def test_normalize_wps_tables_accepts_dict_entry_with_name_and_drive_id():
+    result = normalize_wps_tables({
+        "东湖中餐": {"name": " 东湖午餐12月.xlsx ", "file_id": " F1 ", "drive_id": "D1"},
+    })
+    assert result["东湖中餐"] == {
+        "name": "东湖午餐12月.xlsx", "file_id": "F1", "drive_id": "D1",
+    }
 
 
-def test_normalize_wps_tables_keeps_base_value_when_override_is_blank():
-    base = {"东湖中餐": {"file_id": "BASE_ID", "drive_id": "BASE_DRIVE"}}
-    for blank in ("", "   ", None, {"file_id": ""}, {"file_id": "  "}, {"drive_id": "D2"}):
+def test_normalize_wps_tables_explicit_blank_clears_mapping():
+    base = {"东湖中餐": {"name": "旧.xlsx", "file_id": "BASE_ID", "drive_id": "D"}}
+    for blank in ("", "   ", None, {}, {"file_id": ""}, {"name": "", "file_id": ""}):
         result = normalize_wps_tables({"东湖中餐": blank}, base=base)
-        assert result["东湖中餐"]["file_id"] == "BASE_ID", blank
-    # drive_id 为空时同样不覆盖
-    result = normalize_wps_tables({"东湖中餐": {"file_id": "F9", "drive_id": ""}},
-                                  base=base)
-    assert result["东湖中餐"] == {"file_id": "F9", "drive_id": "BASE_DRIVE"}
+        assert "东湖中餐" not in result, blank
+    # 未提及的子表仍保留 base
+    assert normalize_wps_tables({}, base=base) == base
 
 
-def test_normalize_wps_tables_drops_entries_without_file_id():
-    """没有 file_id 的子表不参与同步 —— 必须被丢掉，而不是留个空壳。"""
-    base = {"东湖中餐": {"file_id": "F1"}}
+def test_normalize_wps_tables_same_file_id_keeps_or_updates_name():
+    base = {"东湖中餐": {"name": "旧名.xlsx", "file_id": "F1"}}
+    assert normalize_wps_tables({"东湖中餐": {"file_id": "F1"}}, base=base) == base
+    renamed = normalize_wps_tables(
+        {"东湖中餐": {"file_id": "F1", "name": "新名.xlsx"}}, base=base)
+    assert renamed["东湖中餐"]["name"] == "新名.xlsx"
+
+
+def test_normalize_wps_tables_drops_unknown_sheets_and_empty_entries():
     result = normalize_wps_tables(
-        {"幽灵表": {"file_id": ""}, "另一个幽灵": {"drive_id": "D"}}, base=base)
-    assert result == {"东湖中餐": {"file_id": "F1"}}
-    # base 里本来就缺 file_id 的条目也会被清掉
-    result = normalize_wps_tables({}, base={"东湖中餐": {"file_id": "F1"},
-                                            "空壳": {"drive_id": "D"}})
-    assert result == {"东湖中餐": {"file_id": "F1"}}
+        {"幽灵表": {"file_id": "X", "name": "X.xlsx"},
+         "东湖中餐": {"file_id": "F1", "name": "东湖.xlsx"}},
+        base={})
+    assert result == {"东湖中餐": {"file_id": "F1", "name": "东湖.xlsx"}}
+    assert set(result) <= set(WPS_LOCAL_SHEETS)
 
 
 def test_normalize_wps_tables_strips_and_skips_unusable_keys():
     result = normalize_wps_tables(
-        {"  东湖中餐  ": "  F1  ", "": "F2", "   ": "F3", 42: "F4"},
-        base={"东湖中餐": {"file_id": "OLD"}})
-    assert result == {"东湖中餐": {"file_id": "F1"}}
+        {"  东湖中餐  ": {"file_id": " F1 ", "name": " 东湖.xlsx "},
+         "": "F2", "   ": "F3", 42: "F4"},
+        base={"东湖中餐": {"file_id": "OLD", "name": "旧.xlsx"}})
+    assert result == {"东湖中餐": {"file_id": "F1", "name": "东湖.xlsx"}}
 
 
-def test_empty_base_is_falsy_and_falls_back_to_factory_defaults():
-    """``base or default_*()`` 是有意的 falsy 兜底：传空 dict 等于没传。
-
-    写进测试是为了防止误以为「base={} 就能拿到空结果」——那会让人以为
-    可以把同步目标清空，实际仍会拿到出厂的 6 张表。
-    """
-    assert normalize_wps_tables({}, base={}) == default_wps_tables()
+def test_empty_mapping_stays_empty_for_explicit_dict():
+    assert normalize_wps_tables({}) == {}
+    assert normalize_wps_tables({}, base={}) == {}
+    # 地址顺序仍保留旧的 falsy 兜底：显式空 base 退回出厂默认。
     assert normalize_wps_address_order({}, base={}) == default_wps_address_order()
-    assert normalize_wps_tables({}, base=None) == default_wps_tables()
-
-
-def test_normalize_wps_tables_adds_new_sheet_on_top_of_base():
-    base = {"东湖中餐": {"file_id": "F1"}}
-    result = normalize_wps_tables({"新增表": "F2"}, base=base)
-    assert result == {"东湖中餐": {"file_id": "F1"}, "新增表": {"file_id": "F2"}}
 
 
 def test_normalize_wps_tables_ignores_unknown_conf_types():
-    base = {"东湖中餐": {"file_id": "F1"}}
+    base = {"东湖中餐": {"file_id": "F1", "name": "xlsx"}}
     result = normalize_wps_tables({"东湖中餐": 123, "别的": object()}, base=base)
-    assert result == {"东湖中餐": {"file_id": "F1"}}
+    assert result == {"东湖中餐": {"file_id": "F1", "name": "xlsx"}}
 
 
 # ----------------------------------------------------------------------
@@ -205,62 +195,27 @@ def test_normalize_wps_address_order_lists_are_independent():
     assert "注入" not in default_wps_address_order()["东湖中餐"]
 
 
-# ----------------------------------------------------------------------
-# normalize_wps_test_tables：默认必须为空（避免回退到过期副本）
-# ----------------------------------------------------------------------
-def test_normalize_wps_test_tables_defaults_to_empty():
-    """默认**不能**继承正式表或历史副本，否则测试模式会写错表。"""
-    assert normalize_wps_test_tables(None) == {}
-    assert normalize_wps_test_tables("nope") == {}
-    assert normalize_wps_test_tables({}) == {}
 
-
-def test_normalize_wps_test_tables_requires_both_sides_non_blank():
-    result = normalize_wps_test_tables({
-        "东湖中餐": "  F1  ",
-        "衣锦中餐": "",
-        "   ": "F3",
-        "医学院中餐": "   ",
-        "": "F4",
+def test_normalize_wps_tables_legacy_file_id_only_fills_default_name():
+    defaults = default_wps_tables()
+    legacy = normalize_wps_tables({
+        "东湖中餐": {"file_id": defaults["东湖中餐"]["file_id"]},
+        "衣锦中餐": {"file_id": "CUSTOM-ID"},
     })
-    assert result == {"东湖中餐": "F1"}
+    assert legacy["东湖中餐"]["name"] == defaults["东湖中餐"]["name"]
+    assert legacy["衣锦中餐"] == {"file_id": "CUSTOM-ID", "name": ""}
 
 
-# ----------------------------------------------------------------------
-# normalize_wps_production_tables：底表必须是「正式表备份」而不是当前生效表
-# ----------------------------------------------------------------------
-def test_normalize_wps_production_tables_uses_independent_production_base():
-    """文档记录的坑：拿当前生效表当底表，备份就失去意义。"""
-    result = normalize_wps_production_tables({"东湖中餐": "NEW_PROD"})
-    assert result["东湖中餐"]["file_id"] == "NEW_PROD"
-    # 没被覆盖的子表仍来自正式表备份
-    assert (result["衣锦中餐"]["file_id"]
-            == DEFAULT_WPS_PRODUCTION_TABLES["衣锦中餐"]["file_id"])
-    # 且不等于「当前生效表」的默认值来源被污染
-    assert result is not DEFAULT_WPS_PRODUCTION_TABLES
+def test_explicit_empty_mapping_survives_config_save_load(tmp_path):
+    from app.core.config import AppConfig
 
-
-def test_normalize_wps_production_tables_ignores_current_effective_tables(monkeypatch):
-    """把「当前生效表」换成测试副本后，正式表备份**不能**跟着变。
-
-    这条是变异测试逼出来的：``DEFAULT_WPS_TABLES`` 目前恰好等于
-    ``DEFAULT_WPS_PRODUCTION_TABLES``，所以「底表写错成 default_wps_tables()」
-    这种 bug 靠对比常量根本抓不到。测试模式的真实场景正是让两者**分叉**
-    （生效表 = 测试副本，正式表 = 线上表），这里就把那个分叉造出来。
-    """
-    production_id = DEFAULT_WPS_PRODUCTION_TABLES["东湖中餐"]["file_id"]
-    monkeypatch.setattr(config_module, "DEFAULT_WPS_TABLES",
-                        {"东湖中餐": {"file_id": "测试副本_ID"}})
-
-    result = normalize_wps_production_tables(None)
-
-    assert result["东湖中餐"]["file_id"] == production_id
-    assert result["东湖中餐"]["file_id"] != "测试副本_ID"
-
-
-def test_normalize_wps_production_tables_tolerates_garbage():
-    result = normalize_wps_production_tables(12345)
-    assert result == default_wps_production_tables()
+    path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg.wps_tables = {}
+    cfg.save(path)
+    assert AppConfig.load(path).wps_tables == {}
+    # 未传 wps_tables 的新配置仍拿到出厂默认表（带名称）。
+    assert AppConfig().wps_tables["东湖中餐"]["name"] == "东湖午餐9月.xlsx"
 
 
 # ----------------------------------------------------------------------

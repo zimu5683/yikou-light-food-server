@@ -19,6 +19,7 @@ from app.wps.sync import (
     KdocsCli,
     WpsCloudError,
     _address_key,
+    verify_effective_tables,
     _find_column,
     column_name,
     date_region,
@@ -249,7 +250,7 @@ def collect_day_orders(config: Any, *, target: _dt.date,
                        log: Callable[[str], Any] | None = None) -> list[MealImport]:
     """读两张云端表（东湖中餐/东湖晚餐）并返回当天要下单的名单。
 
-    读取目标沿用云同步页签的**生效目标**（测试模式下读测试副本）；
+    读取目标沿用云同步页签的「上传表格对应关系」（生效目标映射）；
     任何读取/校验问题都抛 :class:`ImportRefused`，绝不返回半份名单。
     """
     try:
@@ -265,6 +266,12 @@ def collect_day_orders(config: Any, *, target: _dt.date,
             raise ImportRefused(
                 f"找不到 kdocs-cli 组件：{exc} 已拒绝下单；"
                 "可改用「本地 Excel」名单来源人工下单。") from exc
+    try:
+        verify_effective_tables(cli, tables)
+    except WpsCloudError as exc:
+        raise ImportRefused(
+            f"云端表格映射校验失败：{exc}。已拒绝下单；"
+            "请在「云文档同步」页签的「上传表格对应关系」中重新选择后再试。") from exc
 
     meals: list[MealImport] = []
     for meal, table in SSS_SHEET_SOURCES.items():

@@ -1653,53 +1653,78 @@ def test_interior_blank_row_is_not_dumped_at_table_end():
 
 
 # ----------------------------------------------------------------------
-# 生效目标（effective_tables）：闪时送云端名单读取与云同步共用同一份判定
+# 生效目标（effective_tables / verify_effective_tables）：云同步与闪时送共用
 # ----------------------------------------------------------------------
 
 
 class _Cfg:
     def __init__(self, **kwargs):
-        self.wps_test_mode = False
         self.wps_tables = {}
-        self.wps_production_tables = {}
-        self.wps_test_tables = {}
         for key, value in kwargs.items():
             setattr(self, key, value)
 
 
-PROD = {"东湖中餐": {"file_id": "prod-lunch"},
-        "东湖晚餐": {"file_id": "prod-dinner"}}
+def test_effective_tables_accepts_complete_mapping():
+    config = _Cfg(wps_tables={
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1", "drive_id": "D1"},
+    })
+    assert wc.effective_tables(config) == {
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1", "drive_id": "D1"}}
 
 
-def test_effective_tables_production_mode():
-    config = _Cfg(wps_tables={"东湖中餐": {"file_id": "prod-lunch"}},
-                  wps_production_tables=PROD)
-    assert wc.effective_tables(config) == {"东湖中餐": {"file_id": "prod-lunch"}}
+def test_effective_tables_skips_blank_entries_and_rejects_incomplete():
+    assert wc.effective_tables(_Cfg(wps_tables={"东湖中餐": {}})) == {}
+    for bad in ({"name": "东湖午餐9月.xlsx", "file_id": ""},
+                {"name": "", "file_id": "F1"}):
+        with pytest.raises(WpsCloudError, match="不完整"):
+            wc.effective_tables(_Cfg(wps_tables={"东湖中餐": bad}))
 
 
-def test_effective_tables_rejects_non_production_id():
-    config = _Cfg(wps_tables={"东湖中餐": {"file_id": "other"}},
-                  wps_production_tables=PROD)
-    with pytest.raises(WpsCloudError, match="非正式表"):
+def test_effective_tables_rejects_duplicate_file_id():
+    config = _Cfg(wps_tables={
+        "东湖中餐": {"name": "东湖.xlsx", "file_id": "SAME"},
+        "东湖晚餐": {"name": "晚餐.xlsx", "file_id": "SAME"},
+    })
+    with pytest.raises(WpsCloudError, match="不能指向同一个云端表格"):
         wc.effective_tables(config)
 
 
-def test_effective_tables_test_mode_uses_copies_and_rejects_production():
-    config = _Cfg(wps_test_mode=True, wps_production_tables=PROD,
-                  wps_test_tables={"东湖中餐": "copy-lunch"})
-    assert wc.effective_tables(config) == {"东湖中餐": {"file_id": "copy-lunch"}}
+def test_verify_effective_tables_checks_cloud_name():
+    tables = {"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}}
 
-    config.wps_test_tables = {}
-    with pytest.raises(WpsCloudError, match="未配置新的测试副本"):
-        wc.effective_tables(config)
+    class _Cli:
+        def __init__(self, name):
+            self.name = name
 
-    config.wps_test_tables = {"东湖中餐": "prod-lunch"}
-    with pytest.raises(WpsCloudError, match="包含正式表 ID"):
-        wc.effective_tables(config)
+        def file_info(self, file_id):
+            return {"file_id": file_id, "name": self.name, "drive_id": "D1"}
 
-    config.wps_test_tables = {"东湖中餐": "H8vzKoTJVrMP7mA9QG591xqS9W8Bg57iG"}
-    with pytest.raises(WpsCloudError, match="已过期试验田"):
-        wc.effective_tables(config)
+    verified = wc.verify_effective_tables(_Cli("东湖午餐9月.xlsx"), tables)
+    assert verified["东湖中餐"]["drive_id"] == "D1"
+    with pytest.raises(WpsCloudError, match="名称或 file_id 已变化"):
+        wc.verify_effective_tables(_Cli("东湖午餐10月.xlsx"), tables)
+
+
+def test_verify_effective_tables_rejects_unreadable_file():
+    tables = {"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}}
+
+    class _Cli:
+        def file_info(self, file_id):
+            return {"file_id": file_id, "name": ""}
+
+    with pytest.raises(WpsCloudError, match="云端读不到"):
+        wc.verify_effective_tables(_Cli(), tables)
+
+
+def test_search_result_items_filters_folders_and_dedupes():
+    payload = {"items": [
+        {"id": "F1", "name": "东湖午餐9月.xlsx", "drive_id": "D1"},
+        {"id": "F1", "name": "重复.xlsx"},
+        {"id": "DIR", "name": "文件夹", "type": "folder"},
+        {"id": "", "name": "无ID"},
+    ]}
+    assert wc.search_result_items(payload) == [
+        {"name": "东湖午餐9月.xlsx", "file_id": "F1", "drive_id": "D1"}]
 
 
 # ----------------------------------------------------------------------

@@ -17,8 +17,7 @@ import json
 import pytest
 
 from app.core.config import (DEFAULTS_REVISION, AppConfig, default_wps_address_order,
-                        normalize_wps_address_order, normalize_wps_tables,
-                        normalize_wps_test_tables)
+                        normalize_wps_address_order, normalize_wps_tables)
 
 # 这些字段在 __init__ 里写成 `x or "默认值"`，因此**空串会被默认值取代**
 FALSY_FALLBACKS = [
@@ -244,54 +243,6 @@ def test_split_ratio_is_clamped_on_construction():
 
 
 # ----------------------------------------------------------------------
-# v3 → v4：WPS 测试模式出厂值 True → False
-# ----------------------------------------------------------------------
-def test_wps_test_mode_defaults_to_off():
-    """出厂关闭测试模式 —— 开着但一张副本都没有时，上传会被必然拒绝。"""
-    assert AppConfig().wps_test_mode is False
-
-
-def test_legacy_test_mode_without_copies_is_migrated_off():
-    """v3 出厂状态（测试模式开、副本为空）加载即翻成关闭。"""
-    migrated = AppConfig(defaults_revision=3, wps_test_mode=True)
-    assert migrated.wps_test_mode is False
-    assert migrated.defaults_revision == DEFAULTS_REVISION
-
-
-def test_legacy_test_mode_with_copies_is_kept():
-    """真配了测试副本的旧配置**不能**被翻成写正式表。"""
-    kept = AppConfig(defaults_revision=3, wps_test_mode=True,
-                     wps_test_tables={"东湖中餐": "FID"})
-    assert kept.wps_test_mode is True
-    # 空白 / 空串会被规整掉，等同于「没配副本」——这种要翻。
-    blank = AppConfig(defaults_revision=3, wps_test_mode=True,
-                      wps_test_tables={"东湖中餐": "   "})
-    assert blank.wps_test_tables == {}
-    assert blank.wps_test_mode is False
-
-
-def test_current_revision_keeps_an_explicitly_enabled_test_mode():
-    """迁移是一次性的：当前修订版里测试模式开着就是用户的真实选择。"""
-    current = AppConfig(defaults_revision=DEFAULTS_REVISION, wps_test_mode=True)
-    assert current.wps_test_mode is True
-
-
-def test_load_migrates_test_mode_in_an_old_file(tmp_path):
-    """旧 config.json（revision 3、测试模式开、无副本）：加载即翻关并写回。"""
-    path = tmp_path / "config.json"
-    path.write_text(json.dumps({"defaults_revision": 3, "wps_test_mode": True,
-                                "wps_test_tables": {},
-                                "sss_max_workers": 6,
-                                "sss_submit_min_interval_s": 7.0},
-                               ensure_ascii=False), encoding="utf-8")
-
-    loaded = AppConfig.load(path)
-    assert loaded.wps_test_mode is False
-    loaded.save()
-    assert AppConfig.load(path).wps_test_mode is False
-
-
-# ----------------------------------------------------------------------
 # v4 → v5：杭电地址顺序「北门、东1门」→「北门、东门、西区」
 # ----------------------------------------------------------------------
 def test_legacy_hangdian_address_order_is_migrated():
@@ -336,8 +287,6 @@ ROUNDTRIP_FIELDS = {
     "sss_read_timeout_s": 45.0,
     "sss_idempotency_field": "client_request_id",
     "wps_enabled": True,
-    "wps_test_mode": False,
-    "wps_test_file_id": "TEST_FID",
     "wps_drive_id": "DRIVE",
     "wps_cli_path": "/usr/local/bin/kdocs-cli",
     "wps_target_hour_start": 20,
@@ -373,13 +322,14 @@ def test_order_count_none_survives_roundtrip(tmp_path):
 def test_normalizers_are_idempotent_on_messy_input():
     """归一化函数跑两遍必须与跑一遍相同 —— 否则反复读写会让配置持续漂移。
 
-    注意本文件只覆盖**幂等性**；「丢掉没有 file_id 的条目」这条语义由
-    ``test_config_normalization.py`` 负责（变异测试确认：把那个过滤去掉时，
-    本文件仍然通过，而那边有 2 条会失败）。两者互补，不要误以为本文件管了全部。
+    注意本文件只覆盖**幂等性**；映射名称/ID 与显式清空的语义由
+    ``test_config_normalization.py`` 负责。
     """
-    messy_tables = {"  东湖中餐  ": "  F1  ", "": "X", 42: "Y",
-                    "衣锦中餐": {"file_id": "", "drive_id": " D "},
-                    "幽灵": {"file_id": ""}, "医学院晚餐": None}
+    messy_tables = {"  东湖中餐  ": {"file_id": " F1 ", "name": " 甲.xlsx "},
+                    "": "X", 42: "Y",
+                    "衣锦中餐": {"file_id": "", "name": ""},
+                    "幽灵": {"file_id": "F9", "name": "幽灵.xlsx"},
+                    "医学院晚餐": None}
     once = normalize_wps_tables(messy_tables)
     assert normalize_wps_tables(once) == once
 
@@ -388,8 +338,6 @@ def test_normalizers_are_idempotent_on_messy_input():
     once = normalize_wps_address_order(messy_order)
     assert normalize_wps_address_order(once) == once
 
-    once = normalize_wps_test_tables({"东湖中餐": " F1 ", "衣锦中餐": "", "": "X"})
-    assert normalize_wps_test_tables(once) == once
 
 
 def test_normalizers_never_mutate_their_input():
@@ -398,7 +346,6 @@ def test_normalizers_never_mutate_their_input():
     snapshot = {"东湖中餐": {"file_id": "F1"}}
     normalize_wps_tables(source)
     normalize_wps_address_order(source)
-    normalize_wps_test_tables(source)
     assert source == snapshot
 
 

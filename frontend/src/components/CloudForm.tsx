@@ -3,7 +3,7 @@
  *
  * 接入约束：
  * - wps_preview() 返回 preview_id / created_at / expires_at / tables / stats / blocked / warnings /
- *   target_date / test_mode / target_tables；
+ *   target_date / target_tables；
  * - wps_upload(preview_id) 必须传令牌，前端在无有效 token、未授权、预览缺失/过期/本地变化时禁用上传；
  * - 统计只来自结构化字段，不解析 text、不前端自造时间；
  * - 后端上传前复核仍是最终闸门，前端变化检测只是提前作废。
@@ -27,9 +27,10 @@ import {
   api,
   isApiReady,
   isWebTransport,
-  type WpsCopyCheck,
   type WpsPreviewResult,
+  type WpsSearchItem,
   type WpsStatus,
+  type WpsTableTarget,
   type WpsUploadResult,
 } from '@/lib/bridge'
 import {
@@ -77,6 +78,35 @@ const ADDRESS_SHEETS = [
 
 const ADDRESS_PLACEHOLDER = '一行一个地址，从上到下就是排列顺序；留空 = 按地址升序排列'
 
+/** 云端表格映射只接受本地排单表的固定 8 个子表（顺序与后端 WPS_LOCAL_SHEETS 一致）。 */
+const LOCAL_SHEETS = ADDRESS_SHEETS
+
+function tableMapFromConfig(
+  raw: Record<string, WpsTableTarget> | undefined,
+): Record<string, WpsTableTarget> {
+  const result: Record<string, WpsTableTarget> = {}
+  if (!raw) return result
+  for (const sheet of LOCAL_SHEETS) {
+    const item = raw[sheet]
+    if (!item || (!item.name && !item.file_id)) continue
+    result[sheet] = {
+      name: item.name || '',
+      file_id: item.file_id || '',
+      ...(item.drive_id ? { drive_id: item.drive_id } : {}),
+    }
+  }
+  return result
+}
+
+function mappingPayload(tables: Record<string, WpsTableTarget>): Record<string, WpsTableTarget | null> {
+  const payload: Record<string, WpsTableTarget | null> = {}
+  for (const sheet of LOCAL_SHEETS) {
+    const item = tables[sheet]
+    payload[sheet] = item && item.name && item.file_id ? { ...item } : null
+  }
+  return payload
+}
+
 const addressTextareaClass = cn(
   'mt-1 w-full resize-y rounded-[6px] border border-transparent bg-secondary px-2.5 py-1.5',
   'font-mono text-xs leading-relaxed transition-colors outline-none',
@@ -119,16 +149,25 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
   const [previewFailure, setPreviewFailure] = useState<FailureView | null>(null)
   const [uploadResult, setUploadResult] = useState<WpsUploadResult | null>(null)
   const [networkUnknown, setNetworkUnknown] = useState(false)
-  const [copyCheck, setCopyCheck] = useState<WpsCopyCheck | null>(null)
   const [message, setMessage] = useState<Message | null>(null)
-  const [busy, setBusy] = useState<'' | 'preview' | 'upload' | 'auth' | 'refresh' | 'check'>('')
+  const [busy, setBusy] = useState<'' | 'preview' | 'upload' | 'auth' | 'refresh' | 'search'>('')
   const uploadGateRef = useRef(new SingleFlightGate())
   const previewGateRef = useRef(new SingleFlightGate())
   const [enabled, setEnabled] = useState(config?.wps_enabled ?? false)
-  const [testMode, setTestMode] = useState(config?.wps_test_mode ?? true)
+  const [tables, setTables] = useState<Record<string, WpsTableTarget>>(
+    () => tableMapFromConfig(config?.wps_tables),
+  )
+  const [mappingSearchSheet, setMappingSearchSheet] = useState('')
+  const [mappingKeyword, setMappingKeyword] = useState('')
+  const [mappingResults, setMappingResults] = useState<WpsSearchItem[]>([])
+  const [mappingSearchError, setMappingSearchError] = useState('')
+  const [mappingSearched, setMappingSearched] = useState(false)
   const [cliPath, setCliPath] = useState(config?.wps_cli_path ?? '')
   const [marker, setMarker] = useState(config?.wps_marker_enabled ?? true)
   const [sortEnabled, setSortEnabled] = useState(true)
+  const [missingDateTables, setMissingDateTables] = useState<string[]>(
+    config?.wps_missing_date_fill_tables ?? [...ADDRESS_SHEETS],
+  )
   const [addressOrder, setAddressOrder] = useState<Record<string, string[]>>({})
   const [orderDraft, setOrderDraft] = useState<Record<string, string>>({})
   const [advancedOverride, setAdvancedOverride] = useState<boolean | null>(null)
@@ -140,8 +179,8 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
 
   // 草稿指纹：保存队列和刷新都只认当前草稿版本，刷新回填不能覆盖请求发出后的编辑。
   const draftSignature = useMemo(() => previewLocalKey({
-    enabled, testMode, cliPath, marker, sortEnabled, addressOrder,
-  }), [addressOrder, cliPath, enabled, marker, sortEnabled, testMode])
+    enabled, cliPath, marker, sortEnabled, addressOrder, missingDateTables, tables,
+  }), [addressOrder, cliPath, enabled, marker, missingDateTables, sortEnabled, tables])
   const draftSignatureRef = useRef(draftSignature)
   useEffect(() => {
     draftSignatureRef.current = draftSignature
@@ -157,7 +196,7 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
     if (!status.cli_found) return '未找到云同步组件，请展开高级设置检查组件路径'
     if (!status.authenticated) return '尚未完成 WPS 授权，上传被禁用'
     if (!status.excel_path) return '尚未选择本地排单表，请先到「订单处理」选择'
-    if (!status.tables.length) return '尚未配置云端排单表，请联系管理员完成配置'
+    if (!status.tables.length) return '尚未配置云端表格对应关系，请在下方搜索选择目标表格'
     return ''
   }, [status])
 
@@ -179,23 +218,34 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
         && saveGetSavedRevisionRef.current() === startSavedRevision
       if (canApplyServerValues) {
         const nextOrder = next.address_order ?? {}
+        const nextTables = tableMapFromConfig(Object.fromEntries(
+          (next.tables ?? []).map((item) => [item.sheet, {
+            name: item.name ?? '',
+            file_id: item.file_id,
+            ...(item.drive_id ? { drive_id: item.drive_id } : {}),
+          }]),
+        ))
         const nextSignature = previewLocalKey({
           enabled: next.enabled,
-          testMode: next.test_mode,
           cliPath: next.cli_path,
           marker: next.marker_enabled,
           sortEnabled: next.sort_enabled,
           addressOrder: nextOrder,
+          missingDateTables: next.missing_date_fill_tables ?? [...ADDRESS_SHEETS],
+          tables: nextTables,
         })
         hydratedSignatureRef.current = nextSignature
         setSortEnabled(next.sort_enabled)
+        setMissingDateTables(next.missing_date_fill_tables ?? [...ADDRESS_SHEETS])
         if (!orderDirty.current) {
           setAddressOrder((prev) => (
             previewLocalKey(prev) === previewLocalKey(nextOrder) ? prev : nextOrder
           ))
         }
+        setTables((prev) => (
+          previewLocalKey(prev) === previewLocalKey(nextTables) ? prev : nextTables
+        ))
         setEnabled(next.enabled)
-        setTestMode(next.test_mode)
         setCliPath(next.cli_path)
         setMarker(next.marker_enabled)
       }
@@ -212,23 +262,20 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
     }
     const result = await api().save_wps_config({
       enabled,
-      test_mode: testMode,
       cli_path: cliPath,
       drive_id: config?.wps_drive_id ?? '',
-      test_file_id: config?.wps_test_file_id ?? '',
-      test_drive_id: config?.wps_test_drive_id ?? '',
       marker_enabled: marker,
       sort_enabled: sortEnabled,
+      missing_date_fill_tables: missingDateTables,
       address_order: addressOrder,
-      tables: config?.wps_tables ?? {},
-      test_tables: config?.wps_test_tables ?? {},
+      tables: mappingPayload(tables),
     })
     // 保存成功后不再自动 refresh：旧刷新可能把此刻之后的新编辑覆盖掉。
     // 状态由本地草稿/保存队列和随后的显式只读刷新负责。
     return result?.ok === false
       ? { ok: false, reason: result.reason || '配置保存失败' }
       : { ok: true }
-  }, [enabled, testMode, cliPath, marker, sortEnabled, addressOrder, config])
+  }, [enabled, cliPath, marker, sortEnabled, missingDateTables, addressOrder, tables, config])
 
   const configSave = useConfigSave(save)
   const {
@@ -255,33 +302,30 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
     if (loaded.current || !config) return
     loaded.current = true
     setEnabled(config.wps_enabled)
-    setTestMode(config.wps_test_mode)
+    setTables(tableMapFromConfig(config.wps_tables))
     setCliPath(config.wps_cli_path)
     setMarker(config.wps_marker_enabled)
+    setMissingDateTables(config.wps_missing_date_fill_tables ?? [...ADDRESS_SHEETS])
     void refresh()
   }, [config, refresh])
 
   const currentLocalKey = useMemo(() => previewLocalKey({
     enabled,
-    testMode,
     cliPath,
     marker,
     sortEnabled,
     addressOrder,
+    missingDateTables,
     targetDate: status?.target_date ?? '',
-    // 写入目标/时间窗/驱动等任何后端配置变化都让预览立即作废。
-    targetTables: config?.wps_tables ?? {},
-    testTables: config?.wps_test_tables ?? {},
+    // 写入目标/时间窗/驱动等任何配置变化都让预览立即作废（含尚未落盘的映射编辑）。
+    targetTables: tables,
     driveId: config?.wps_drive_id ?? '',
-    testFileId: config?.wps_test_file_id ?? '',
-    testDriveId: config?.wps_test_drive_id ?? '',
     targetHourStart: config?.wps_target_hour_start,
     targetHourEnd: config?.wps_target_hour_end,
     sortDefaults: status?.address_order_defaults ?? {},
-  }), [enabled, testMode, cliPath, marker, sortEnabled, addressOrder, status?.target_date,
-    status?.address_order_defaults, config?.wps_tables, config?.wps_test_tables,
-    config?.wps_drive_id, config?.wps_test_file_id, config?.wps_test_drive_id,
-    config?.wps_target_hour_start, config?.wps_target_hour_end])
+  }), [enabled, cliPath, marker, sortEnabled, addressOrder, missingDateTables, tables,
+    status?.target_date, status?.address_order_defaults,
+    config?.wps_drive_id, config?.wps_target_hour_start, config?.wps_target_hour_end])
 
   const freshness = previewFreshness(previewHandle, currentLocalKey)
   const preview = previewHandle?.preview ?? null
@@ -406,17 +450,66 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
     }
   }
 
-  async function onCheckCopies() {
-    if (busy !== '' || operationActive) return
-    setBusy('check')
-    setCopyCheck(null)
+  function openMappingSearch(sheet: string) {
+    const current = tables[sheet]
+    setMappingSearchSheet(sheet)
+    setMappingKeyword((current?.name || '').replace(/\.[^.]+$/, ''))
+    setMappingResults([])
+    setMappingSearchError('')
+    setMappingSearched(false)
+  }
+
+  function closeMappingSearch() {
+    setMappingSearchSheet('')
+    setMappingKeyword('')
+    setMappingResults([])
+    setMappingSearchError('')
+    setMappingSearched(false)
+  }
+
+  async function onSearchMapping() {
+    const keyword = mappingKeyword.trim()
+    if (!mappingSearchSheet || !keyword || busy !== '' || operationActive) return
+    setBusy('search')
+    setMappingSearchError('')
+    setMappingSearched(false)
+    setMappingResults([])
     try {
-      setCopyCheck(await api().wps_check_copies())
+      const result = await api().wps_search_tables(keyword)
+      if (!result.ok) {
+        setMappingSearchError(result.reason || '云端表格搜索失败')
+      } else {
+        setMappingResults(result.items ?? [])
+      }
+      setMappingSearched(true)
     } catch (error) {
-      setCopyCheck({ ok: false, reason: classifyRequestError(error).detail })
+      setMappingSearchError(classifyRequestError(error).detail)
+      setMappingSearched(true)
     } finally {
       setBusy('')
     }
+  }
+
+  function selectMapping(sheet: string, item: WpsSearchItem) {
+    if (!item.name || !item.file_id) return
+    setTables((prev) => ({
+      ...prev,
+      [sheet]: {
+        name: item.name,
+        file_id: item.file_id,
+        ...(item.drive_id ? { drive_id: item.drive_id } : {}),
+      },
+    }))
+    closeMappingSearch()
+  }
+
+  function clearMapping(sheet: string) {
+    setTables((prev) => {
+      const next = { ...prev }
+      delete next[sheet]
+      return next
+    })
+    if (mappingSearchSheet === sheet) closeMappingSearch()
   }
 
   async function onAuthorize() {
@@ -474,7 +567,6 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
     await refresh()
   }
 
-  const effectiveTestTarget = preview?.test_mode === true || (!preview && testMode)
   const primaryLabel = networkUnknown
     ? (operationActive ? '查询操作状态' : '重新确认状态')
     : gate.ok
@@ -529,44 +621,143 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
         )}
         {previewError && !message && <Callout tone="danger" title="预览失败">{previewError}</Callout>}
 
-        <div className="mb-3.5 grid gap-2 sm:grid-cols-2">
-          <div className="flex items-center justify-between gap-3 rounded-lg border bg-card px-3 py-2.5">
-            <div className="min-w-0">
-              <p className="text-[13px] font-medium">启用云文档同步</p>
-              <p className="text-[11px] text-muted-foreground">关闭时预览与上传都会被拒绝</p>
-            </div>
-            <Switch
-              checked={enabled}
-              // 关/开云同步会让服务端立刻作废所有未使用的预览令牌；这里同步清掉手上那份，
-              // 避免开关回到原值后界面误以为旧预览仍然有效。
-              onCheckedChange={(next) => {
-                if (next !== enabled) setPreviewHandle(null)
-                setEnabled(next)
-              }}
-              disabled={busy !== '' || operationActive}
-              aria-label="启用云文档同步"
-            />
+        <div className="mb-3.5 flex items-center justify-between gap-3 rounded-lg border bg-card px-3 py-2.5">
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium">启用云文档同步</p>
+            <p className="text-[11px] text-muted-foreground">关闭时预览与上传都会被拒绝</p>
           </div>
-          <div className={cn('flex items-center justify-between gap-3 rounded-lg border bg-card px-3 py-2.5', !testMode && 'border-warning/50 bg-warning/5')}>
-            <div className="min-w-0">
-              <p className="text-[13px] font-medium">{testMode ? '测试模式' : '正式模式'}</p>
-              <p className="text-[11px] text-muted-foreground">
-                {testMode ? '写入测试副本，不碰正式排单表' : '会写入正式目标；请先预览并核对副本'}
-              </p>
-            </div>
-            <Switch
-              checked={testMode}
-              onCheckedChange={setTestMode}
-              disabled={busy !== '' || operationActive}
-              aria-label="切换测试或正式模式"
-            />
-          </div>
+          <Switch
+            checked={enabled}
+            // 关/开云同步会让服务端立刻作废所有未使用的预览令牌；这里同步清掉手上那份，
+            // 避免开关回到原值后界面误以为旧预览仍然有效。
+            onCheckedChange={(next) => {
+              if (next !== enabled) setPreviewHandle(null)
+              setEnabled(next)
+            }}
+            disabled={busy !== '' || operationActive}
+            aria-label="启用云文档同步"
+          />
         </div>
 
         <div className="mb-3.5 flex flex-wrap items-center gap-2 text-[11px]">
           <StatusPill label={!status ? '状态未知' : !status.cli_found ? '未找到组件' : status.authenticated ? '已授权' : '未授权'} tone={status?.authenticated ? 'success' : 'warning'} />
           <span className="text-muted-foreground">目标日期：<b className="tabular text-foreground">{status?.target_date || '—'}</b></span>
         </div>
+
+        <section className="mb-3.5 rounded-lg border bg-card px-3 py-2.5" aria-label="上传表格对应关系">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[13px] font-medium">上传表格对应关系</p>
+            <span className="text-[11px] text-muted-foreground">
+              已设置 {LOCAL_SHEETS.filter((sheet) => Boolean(tables[sheet]?.name && tables[sheet]?.file_id)).length}/{LOCAL_SHEETS.length} 张
+            </span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            本地表格 → WPS 表格：按关键词搜索云端文件并选择；留空表示该本地子表不上传。预览/上传前会核对云端当前名称与 file_id 是否仍一致。
+          </p>
+          {status?.mapping_error && (
+            <p className="mt-1.5 text-[11px] text-destructive">{status.mapping_error}</p>
+          )}
+          <div className="mt-2 space-y-1.5">
+            {LOCAL_SHEETS.map((sheet) => {
+              const item = tables[sheet]
+              const searching = mappingSearchSheet === sheet
+              return (
+                <div key={sheet} className="rounded-md border px-2.5 py-1.5" data-wps-mapping={sheet}>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px]">
+                    <span className="w-20 shrink-0 font-medium text-foreground">{sheet}</span>
+                    <span className="shrink-0 text-muted-foreground">→</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {item?.name && item?.file_id ? (
+                        <>
+                          <span className="font-medium text-foreground">{item.name}</span>
+                          <span className="ml-1.5 font-mono text-[10px] text-muted-foreground">{item.file_id}</span>
+                        </>
+                      ) : item?.file_id ? (
+                        <span className="text-warning">待重新选择（云端表格名称缺失）</span>
+                      ) : (
+                        <span className="text-muted-foreground">未选择（不上传）</span>
+                      )}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={busy !== '' || operationActive}
+                      onClick={() => (searching ? closeMappingSearch() : openMappingSearch(sheet))}
+                    >
+                      {item ? '更换' : '搜索选择'}
+                    </Button>
+                    {item && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy !== '' || operationActive}
+                        onClick={() => clearMapping(sheet)}
+                      >
+                        清除
+                      </Button>
+                    )}
+                  </div>
+                  {searching && (
+                    <div className="mt-2 border-t pt-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="min-w-[180px] flex-1">
+                          <TextInput
+                            id={`wps-mapping-search-${sheet}`}
+                            value={mappingKeyword}
+                            onChange={(e) => setMappingKeyword(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void onSearchMapping()
+                              }
+                            }}
+                            placeholder="输入云端表格名称关键词，如 东湖午餐"
+                            disabled={busy !== '' || operationActive}
+                          />
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={busy !== '' || operationActive || !mappingKeyword.trim()}
+                          onClick={() => void onSearchMapping()}
+                        >
+                          {busy === 'search' ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}
+                          {busy === 'search' ? '搜索中…' : '搜索'}
+                        </Button>
+                        <Button type="button" variant="outline" size="sm" onClick={closeMappingSearch}>
+                          取消
+                        </Button>
+                      </div>
+                      {mappingSearchError && (
+                        <p className="mt-1.5 text-[11px] text-destructive">{mappingSearchError}</p>
+                      )}
+                      {mappingSearched && !mappingSearchError && mappingResults.length === 0 && (
+                        <p className="mt-1.5 text-[11px] text-muted-foreground">没有找到匹配的云端表格，请换个关键词。</p>
+                      )}
+                      {mappingResults.length > 0 && (
+                        <div className="mt-1.5 max-h-48 space-y-1 overflow-auto" role="listbox" aria-label={`${sheet} 可选云端表格`}>
+                          {mappingResults.map((result) => (
+                            <button
+                              key={result.file_id}
+                              type="button"
+                              className="flex w-full min-w-0 items-center justify-between gap-2 rounded-md border bg-secondary/30 px-2 py-1.5 text-left text-[11px] hover:bg-secondary"
+                              onClick={() => selectMapping(sheet, result)}
+                            >
+                              <span className="min-w-0 truncate font-medium text-foreground">{result.name}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{result.file_id}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </section>
 
         <AdvancedSection
           id="cloud-advanced"
@@ -580,7 +771,7 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
           </Field>
           <div className="mb-3.5 flex items-center gap-2 text-[12px] text-muted-foreground">
             <Switch checked={marker} onCheckedChange={setMarker} aria-label="写入协作者通讯记号" disabled={busy !== '' || operationActive} />
-            <span>写入协作者通讯记号（测试模式不写）</span>
+            <span>写入协作者通讯记号</span>
           </div>
 
           <div className="mb-3.5 rounded-lg border px-3 py-2.5">
@@ -642,16 +833,33 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
             )}
           </div>
 
-          {status?.tables && status.tables.length > 0 && (
-            <div className="mb-3.5 rounded-lg border px-3 py-2.5 text-[11px] text-muted-foreground">
-              <p className="mb-1 font-medium text-foreground">写入对应关系</p>
-              {status.tables.map((table) => (
-                <p key={table.sheet} className="truncate">
-                  {table.sheet} → {table.file_id.slice(0, 12)}…{table.last_sync ? `（上次同步 ${table.last_sync.replace('T', ' ')}）` : ''}
-                </p>
+          <div className="mb-3.5 rounded-lg border px-3 py-2.5">
+            <p className="text-[13px] font-medium">缺少目标日期列时仍补齐资料</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              云端表没有目标日期列时，勾选的子表仍补齐姓名、地址、电话、类型、餐种、总餐次与公式（已出餐/剩余餐按其它日期列计算），但不写日期 1、也不新建日期列；如需当天送餐，请协作者先在云端补上日期列并标 1。
+            </p>
+            <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {ADDRESS_SHEETS.map((sheet) => (
+                <label key={sheet} className="flex items-center gap-1.5 text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={missingDateTables.includes(sheet)}
+                    disabled={busy !== '' || operationActive}
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      setMissingDateTables((prev) => {
+                        const next = new Set(prev)
+                        if (checked) next.add(sheet)
+                        else next.delete(sheet)
+                        return ADDRESS_SHEETS.filter((name) => next.has(name))
+                      })
+                    }}
+                  />
+                  {sheet}
+                </label>
               ))}
             </div>
-          )}
+          </div>
 
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={busy !== '' || operationActive} onClick={() => void refresh()} title="只读刷新：不会上传、不会解除阻断、不会自动重试">
@@ -663,9 +871,6 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
             {status?.authenticated && (
               <Button variant="outline" size="sm" disabled={busy !== '' || operationActive} onClick={() => void onLogout()}>退出授权</Button>
             )}
-            <Button variant="outline" size="sm" disabled={busy !== '' || operationActive} onClick={() => void onCheckCopies()}>
-              {busy === 'check' ? '核对中…' : '重新核对副本一致性'}
-            </Button>
           </div>
         </AdvancedSection>
 
@@ -693,8 +898,6 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
         {enabled && status?.cli_found && status?.authenticated && (
           <ReuploadPanel disabled={busy !== ''} logReveal={logReveal} />
         )}
-
-        {copyCheck && <CopyCheckCard check={copyCheck} />}
 
       </div>
 
@@ -737,14 +940,19 @@ export function CloudForm({ logReveal }: { logReveal?: LogReveal }) {
         description="服务端会再次只读复核本地文件、目标表与计划指纹；任何变化都会拒绝上传且一个格子都不写。"
         details={preview ? (
           <div className="space-y-2">
-            <PreviewHeader preview={preview} effectiveTestTarget={effectiveTestTarget} />
+            <PreviewHeader preview={preview} />
             <PreviewCounts counts={counts} blocked={blocked} compact />
+            {preview.missing_date_fill && (
+              <p className="rounded-md border border-warning/40 bg-warning/10 px-2.5 py-2 text-[11px] text-warning">
+                {preview.missing_date_fill.message}
+              </p>
+            )}
           </div>
         ) : null}
-        acknowledge="我确认按此次预览结果写入云端，并已核对测试/正式目标与统计"
+        acknowledge="我确认按此次预览结果写入云端，并已核对目标表格与统计"
         confirmLabel="确认上传"
         busy={busy === 'upload'}
-        danger={!effectiveTestTarget}
+        danger
         onConfirm={performUpload}
       />
 
@@ -784,11 +992,11 @@ function SaveIndicator({ state, onRetry, onSaveNow }: {
   )
 }
 
-function PreviewHeader({ preview, effectiveTestTarget }: { preview: WpsPreviewResult; effectiveTestTarget: boolean }) {
+function PreviewHeader({ preview }: { preview: WpsPreviewResult }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border bg-secondary/40 px-2.5 py-1.5 text-[11px]">
       <span>目标日期：<b className="tabular text-foreground">{preview.target_date || '—'}</b></span>
-      <span>写入目标：<b className={effectiveTestTarget ? 'text-success' : 'text-warning'}>{effectiveTestTarget ? '测试副本' : '正式目标'}</b></span>
+      <span>写入目标：<b className="text-warning">云端表格</b></span>
       <span>创建于：<b className="tabular">{preview.created_at || '—'}</b></span>
       <span>过期于：<b className="tabular">{preview.expires_at || '—'}</b></span>
     </div>
@@ -846,7 +1054,7 @@ function StructuredPreview({
       </div>
       <p className="mt-1 text-[11px] text-muted-foreground">{freshness.reason || '预览有效，可确认上传'}</p>
       <div className="mt-2">
-        <PreviewHeader preview={preview} effectiveTestTarget={preview.test_mode} />
+        <PreviewHeader preview={preview} />
       </div>
       <div className="mt-2"><PreviewCounts counts={counts} blocked={blocked} /></div>
 
@@ -869,6 +1077,9 @@ function StructuredPreview({
               </span>
             </summary>
             {table.blocked_reason && <p className="mt-1.5 text-destructive">阻断：{table.blocked_reason}</p>}
+            {table.target_missing && (
+              <p className="mt-1.5 text-warning">云端无目标日期列：只补齐资料，不写日期 1</p>
+            )}
             {table.target_header && (
               <p className="mt-1.5 text-muted-foreground">目标列：{table.target_header}（第 {table.target_col} 列）</p>
             )}
@@ -885,6 +1096,7 @@ function StructuredPreview({
                     {change.kind === 'new' ? '新增' : change.needs_write ? '更新' : '不变'} {change.name || '—'}
                     {change.phone ? `（${change.phone}）` : ''}
                     {change.detail ? `：${change.detail}` : ''}
+                    {change.target_missing ? '（无目标日期列：不写日期 1）' : ''}
                   </li>
                 ))}
               </ul>
@@ -945,6 +1157,11 @@ function ResultCard({
         ))}
       </ul>
       {failure && <p className="mt-1 font-medium text-foreground">下一步：{failure.nextStep}</p>}
+      {result.missing_date_fill?.message && (
+        <p className="mt-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-[11px] text-warning">
+          {result.missing_date_fill.message}
+        </p>
+      )}
       {failure?.blockingRetained && (
         <p className="mt-1 text-muted-foreground">阻断保持：修复/核对完成前不要重新上传，也不要删除账本或直接重传。</p>
       )}
@@ -956,33 +1173,5 @@ function ResultCard({
       )}
     </Callout>
     </div>
-  )
-}
-
-function CopyCheckCard({ check }: { check: WpsCopyCheck }) {
-  const tone: Tone = !check.ok ? 'danger' : check.all_aligned ? 'success' : 'warning'
-  return (
-    <Callout tone={tone} title="副本一致性核对">
-      {!check.ok ? (
-        <p>{check.reason || '核对失败'}</p>
-      ) : check.all_aligned ? (
-        <p>
-          {(check.tables ?? []).length} 张副本与正式表行数/姓名序列一致，测试结果可代表线上情况。
-        </p>
-      ) : (
-        <>
-          <p>有副本已过时：{(check.drifted ?? []).join('、') || '详见下方'}。建议先在云端同步副本或改用正式目标重新预览。</p>
-          <div className="mt-1 space-y-0.5 text-muted-foreground">
-            {(check.tables ?? []).map((table) => (
-              <p key={table.sheet}>
-                {table.sheet}：正式 {table.production_rows ?? '—'} / 副本 {table.rows ?? '—'}
-                {table.missing?.length ? `，副本缺 ${table.missing.join('、')}` : ''}
-                {table.extra?.length ? `，副本多 ${table.extra.join('、')}` : ''}
-              </p>
-            ))}
-          </div>
-        </>
-      )}
-    </Callout>
   )
 }

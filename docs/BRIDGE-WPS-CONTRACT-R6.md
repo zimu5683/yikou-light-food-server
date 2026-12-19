@@ -1,6 +1,10 @@
 # Bridge / WPS 最终请求-响应契约（R6 安全修复后，给前端 D）
 
 - 基线：`main c9a79cf` / v3.6.12；本文件对应 A 会话 R6 接线修复（W1/W3/W5/W6/W7/R6-9）。
+- **2026-12-19 变更**：测试模式/测试副本相关字段与 `wps_check_copies` 接口已移除；目标表改由
+  「上传表格对应关系」（固定 8 个本地子表 → 云端表格名称 + `file_id`）配置，并新增只读
+  `wps_search_tables(keyword)` 供界面搜索云端表格。下表与示例中涉及 `wps_check_copies`、
+  `test_mode`、`wps_test_*`、`wps_production_tables` 的条目仅作历史契约参考，其余字段仍适用。
 - 适用对象：`frontend/` 的所有调用方（`CloudForm.tsx`、`TaskPanel.tsx`、
   `lib/bridge.ts`、`lib/taskOutcome.ts`、`lib/operationStatus.ts`）。
 - 只描述**已实现且已验证**的行为；证据命令见文末第 10 节。

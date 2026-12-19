@@ -74,7 +74,6 @@ def wps_env(tmp_path, monkeypatch):
     excel.write_bytes(state["excel_bytes"])
     bridge = Bridge(config_path=str(tmp_path / "config.json"))
     bridge._config.excel_path = excel
-    bridge._config.wps_test_mode = True
     bridge._config.wps_marker_enabled = True
     # W5：云同步默认关闭时服务端拒绝预览/上传；本文件测的是已开启时的令牌流程。
     bridge._config.wps_enabled = True
@@ -134,7 +133,7 @@ def test_preview_returns_one_shot_token_and_structured_changes(wps_env):
     for key in ("preview_id", "created_at", "expires_at", "expires_in",
                 "local_sha256", "context_fingerprint", "plan_fingerprint",
                 "fingerprint", "target_tables", "tables", "blocked", "warnings",
-                "stats", "summary", "text", "target_date", "test_mode"):
+                "stats", "summary", "text", "target_date"):
         assert key in got, key
     assert got["status"] == "preview_ready"
     assert got["next_action"] == "wps_upload(preview_id)"

@@ -56,14 +56,12 @@ def main() -> None:
             print(f"authenticated: {cli.authenticated()}")
         except WpsCloudError as exc:
             print(f"kdocs-cli: 未找到（{exc}）")
-        print(f"wps_enabled: {cfg.wps_enabled}  test_mode: {cfg.wps_test_mode}")
-        targets = cfg.wps_test_tables if cfg.wps_test_mode else {
-            sheet: conf.get("file_id", "") for sheet, conf in cfg.wps_tables.items()
-        }
-        print(f"{'测试副本' if cfg.wps_test_mode else '正式表'}目标 {len(targets)} 张：")
+        print(f"wps_enabled: {cfg.wps_enabled}")
+        targets = cfg.wps_tables or {}
+        print(f"云端目标 {len(targets)} 张：")
         for sheet, value in targets.items():
             conf = {"file_id": value} if isinstance(value, str) else value
-            print(f"  {sheet} -> {conf.get('file_id', '')}")
+            print(f"  {sheet} -> {conf.get('name', '')} ({conf.get('file_id', '')})")
         return
     if "--sss-import-check" in sys.argv:
         # 「闪时送下单」云端名单只读自检：确认 kdocs-cli、生效目标表、当天列与
@@ -84,7 +82,7 @@ def main() -> None:
             raise SystemExit(1) from None
         print(f"kdocs-cli: {cli.path}")
         print(f"authenticated: {cli.authenticated()}")
-        print(f"名单来源: {cfg.sss_order_source}  test_mode: {cfg.wps_test_mode}")
+        print(f"名单来源: {cfg.sss_order_source}")
         target = target_date_for(start_hour=cfg.wps_target_hour_start,
                                  end_hour=cfg.wps_target_hour_end)
         print(f"识别日期: {target.isoformat()}（{target.month}.{target.day}）")
@@ -95,7 +93,8 @@ def main() -> None:
             raise SystemExit(1) from None
         for meal, table in SSS_SHEET_SOURCES.items():
             conf = tables.get(table) or {}
-            print(f"  {meal} <- {table}  file_id={conf.get('file_id', '')}")
+            print(f"  {meal} <- {table}  name={conf.get('name', '')}  "
+                  f"file_id={conf.get('file_id', '')}")
         try:
             meals = collect_day_orders(cfg, target=target, cli=cli)
         except ImportRefused as exc:

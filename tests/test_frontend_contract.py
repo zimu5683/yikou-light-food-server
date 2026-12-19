@@ -82,8 +82,7 @@ def wps_bridge(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge_module, "SyncLedger",
                         lambda *a, **k: SyncLedger(tmp_path / "ledger.json"))
     bridge = _bridge(tmp_path)
-    bridge._config.wps_tables = {"东湖中餐": {"file_id": "F1"}}
-    bridge._config.wps_production_tables = {"东湖中餐": {"file_id": "P1"}}
+    bridge._config.wps_tables = {"东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}}
 
     class _Cli:
         path = "/fake/kdocs-cli"
@@ -116,38 +115,34 @@ def test_wps_status_satisfies_contract_even_without_cli(wps_bridge, monkeypatch)
 
 
 # ----------------------------------------------------------------------
-# wps_check_copies → WpsCopyCheck / WpsCopyCheckItem
+# wps_search_tables → WpsSearchTablesResult
 # ----------------------------------------------------------------------
-def test_wps_check_copies_satisfies_contract(tmp_path, monkeypatch):
-    monkeypatch.setattr(bridge_module, "effective_tables",
-                        lambda _cfg: {"东湖中餐": {"file_id": "COPY"}})
+def test_wps_search_tables_satisfies_contract(tmp_path, monkeypatch):
     bridge = _bridge(tmp_path)
 
     class _Cli:
         path = "/fake/kdocs-cli"
 
-        def read_grid(self, file_id, *args, **kwargs):
-            return {(2, 0): "张", (2, 2): "111"}
+        def authenticated(self) -> bool:
+            return True
+
+        def search_files(self, keyword, **kwargs):
+            return {"items": [{"name": "东湖午餐9月.xlsx", "file_id": "F1",
+                               "drive_id": "D1"}]}
 
     monkeypatch.setattr(bridge, "_wps_cli", lambda: _Cli())
-    result = bridge.wps_check_copies()
+    result = bridge.wps_search_tables("东湖")
 
-    assert_required_present("WpsCopyCheck", result)
-    for item in result["tables"]:
-        assert_required_present("WpsCopyCheckItem", item)
+    assert_required_present("WpsSearchTablesResult", result)
+    assert result["items"] == [{"name": "东湖午餐9月.xlsx", "file_id": "F1",
+                               "drive_id": "D1"}]
 
 
-def test_wps_check_copies_failure_shape_satisfies_contract(tmp_path, monkeypatch):
-    """``{"ok": False, "reason": ...}`` 也是合法返回，前端只会读这两个可选项。"""
+def test_wps_search_tables_failure_shape_satisfies_contract(tmp_path):
     bridge = _bridge(tmp_path)
-    monkeypatch.setattr(bridge_module, "effective_tables",
-                        lambda _cfg: {"东湖中餐": {"file_id": "COPY"}})
-
-    def boom():
-        raise WpsCloudError("kdocs-cli 未找到")
-
-    monkeypatch.setattr(bridge, "_wps_cli", boom)
-    assert_required_present("WpsCopyCheck", bridge.wps_check_copies())
+    result = bridge.wps_search_tables("")
+    assert_required_present("WpsSearchTablesResult", result)
+    assert result["ok"] is False and result["items"] == []
 
 
 # ----------------------------------------------------------------------
@@ -155,14 +150,14 @@ def test_wps_check_copies_failure_shape_satisfies_contract(tmp_path, monkeypatch
 # ----------------------------------------------------------------------
 def test_interface_parser_reads_real_definitions():
     app_config = ts_fields("AppConfigState")
-    assert len(app_config) >= 30, "解析到的字段太少，正则很可能失效了"
+    assert len(app_config) >= 25, "解析到的字段太少，正则很可能失效了"
     # 必需与可选字段都要能区分出来
     assert app_config["target_url"] is False
     assert app_config["sss_idempotency_field"] is True
 
     assert ts_fields("WpsTableState") == {
-        "sheet": False, "file_id": False, "effective_file_id": False,
-        "last_sync": False, "last_people": False}
+        "sheet": False, "name": False, "drive_id": True, "file_id": False,
+        "effective_file_id": False, "last_sync": False, "last_people": False}
 
     with pytest.raises(AssertionError):
         ts_fields("这个接口不存在")

@@ -93,6 +93,8 @@ class Change:
     # 地址）。排序后重定位时用它核对"写回的那一行确实还是原来这一行"——地址是
     # 每个写错行的场景都会失配的信号（D01）。
     address_in_sheet: str = ""
+    #: 这张表的云端表头没有目标日期列：按配置只补齐资料，绝不写日期格 1。
+    target_missing: bool = False
 
     @property
     def target_blocked(self) -> bool:
@@ -102,7 +104,8 @@ class Change:
     @property
     def needs_write(self) -> bool:
         """这条变更是否真的需要写云端（目标格已是目标状态且无需补格式时为 ``False``）。"""
-        return (((not self.target_ok) and not self.target_blocked)
+        return (((not self.target_ok) and not self.target_blocked
+                 and not self.target_missing)
                 or self.total_after != self.total_before
                 or self.fill_type or self.fill_kind or self.fill_formula)
 
@@ -191,6 +194,9 @@ class SheetPlan:
     # build_plan 构建该计划时所用 ledger 的磁盘快照摘要（_loaded_digest）。
     # apply_plan 在锁内必须拿它与最新磁盘账本比较，不能用执行时新加载的 ledger 冒充。
     ledger_digest: str | None = None
+    #: 云端表里没有目标日期列（仅在配置允许该表时出现）：只补齐/新增其它资料，
+    #: 不写日期 1、不新建日期列；已出餐/剩余餐公式仍按其它日期列生成。
+    target_missing: bool = False
 
     @property
     def applied(self) -> bool:

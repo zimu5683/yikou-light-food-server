@@ -44,6 +44,7 @@ LEAVE_EMPTY = "leave_empty"
 REASON_NEW_PERSON = "cloud_person_absent"
 REASON_CELL_MARKED = "cloud_cell_marked"
 REASON_CELL_EMPTY = "cloud_cell_empty"
+REASON_TARGET_ABSENT = "cloud_target_date_absent"
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ class RebuildSheet:
         """计数键与 :attr:`RebuildRow.reason` 是**同一套机器码**，界面据此出中文。"""
         counts = {"mark_synced": 0, "leave_empty": 0,
                   REASON_NEW_PERSON: 0, REASON_CELL_MARKED: 0,
-                  REASON_CELL_EMPTY: 0,
+                  REASON_CELL_EMPTY: 0, REASON_TARGET_ABSENT: 0,
                   "rows": len(self.rows), "people": len(self.entries)}
         for row in self.rows:
             counts[row.decision] = counts.get(row.decision, 0) + 1
@@ -127,7 +128,7 @@ class RebuildProposal:
     def counts(self) -> dict[str, int]:
         counts = {"mark_synced": 0, "leave_empty": 0,
                   REASON_NEW_PERSON: 0, REASON_CELL_MARKED: 0,
-                  REASON_CELL_EMPTY: 0,
+                  REASON_CELL_EMPTY: 0, REASON_TARGET_ABSENT: 0,
                   "rows": 0, "people": 0, "sheets": len(self.sheets),
                   "skipped_sheets": 0}
         for sheet in self.sheets:
@@ -167,6 +168,10 @@ def _row_decision(change: Change) -> tuple[str, str]:
     if change.kind != "existing":
         # 云端没有这个人：必须留空，否则这一批的新客户永远建不出来。
         return LEAVE_EMPTY, REASON_NEW_PERSON
+    if getattr(change, "target_missing", False):
+        # 云端没有目标日期列：无法从日期格证明是否已入账；按已入账处理，
+        # 避免账本丢失后下一批把已经补过的餐重复加一遍（宁漏勿重）。
+        return MARK_SYNCED, REASON_TARGET_ABSENT
     if change.target_ok or change.target_blocked:
         # 云端这一格已经有值：要么是我们上一批写进去的 1，要么是协作者写的 0 等。
         # 分不清，按"已经入账"处理 —— 宁漏勿重。
@@ -276,7 +281,12 @@ def format_rebuild(proposal: RebuildProposal) -> str:
                      f"留空 {sheet_counts['leave_empty']} 行")
         for row in sheet.rows:
             slot_note = f"第 {row.slot} 行 " if row.slot > 1 else ""
-            if row.decision == MARK_SYNCED:
+            if row.decision == MARK_SYNCED and row.reason == REASON_TARGET_ABSENT:
+                lines.append(
+                    f"    · {row.name}（{row.phone}）{slot_note}"
+                    f"云端没有目标日期列 → 按已入账 {row.anchor} 餐"
+                    f"（本批不会再加；宁漏勿重）")
+            elif row.decision == MARK_SYNCED:
                 lines.append(
                     f"    · {row.name}（{row.phone}）{slot_note}"
                     f"云端这一格已是「{row.cell_value}」→ 记已入账 {row.anchor} 餐"
@@ -339,6 +349,7 @@ __all__ = [
     "REASON_CELL_EMPTY",
     "REASON_CELL_MARKED",
     "REASON_NEW_PERSON",
+    "REASON_TARGET_ABSENT",
     "REBUILD_CONFIRM_WORD",
     "REBUILD_MIN_NOTE",
     "RebuildProposal",

@@ -498,7 +498,8 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
                       order_map: Mapping[str, Sequence[str]],
                       sort_enabled: bool,
                       ledger: SyncLedger | None = None,
-                      prefetch: _SheetPrefetch | None = None) -> SheetPlan:
+                      prefetch: _SheetPrefetch | None = None,
+                      fill_missing_date: bool = False) -> SheetPlan:
     """为**单个**子表生成写入计划（只读云端，不写任何东西）。
 
     本函数是把 ``build_plan`` 的循环体**原样搬出来**的，除下列两点外没有任何改动：
@@ -583,18 +584,30 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
     stray_dates = [(int(col) + 1, str(text)) for col, text in header.items()
                    if int(col) + 1 > date_hi and parse_date_header(text)]
     found = find_target_column(header, target, col_from=date_lo, col_to=date_hi)
+    plan.date_cols = [column for column, _text in date_headers(header, date_lo, date_hi)]
     if not found:
         note = ("（注意：备注右侧那些『9.14 周一』样式的格子是协作者的标记列，"
                 "不会当成日期列）" if stray_dates else "")
+        has_local_meals = any(int(getattr(order, "meals", 0) or 0) > 0
+                              for order in orders)
+        if not fill_missing_date or not has_local_meals:
+            plan.warnings.append(
+                f"云端表里没有 {target.month}.{target.day} 这一列，"
+                f"请确认协作者是否已加好当天的列{note}")
+            return plan
+        plan.target_missing = True
         plan.warnings.append(
-            f"云端表里没有 {target.month}.{target.day} 这一列，"
-            f"请确认协作者是否已加好当天的列{note}")
-        return plan
-    plan.target_col, plan.target_header = found[0] + 1, found[1]
-    plan.date_cols = [column for column, _text in date_headers(header, date_lo, date_hi)]
-    if not plan.date_cols:
-        plan.warnings.append("日期区间里一个日期列都没读到，已拒绝写入")
-        return plan
+            f"云端表里没有 {target.month}.{target.day} 这一列：本次仍补齐/新增姓名、"
+            f"地址、电话、类型、餐种、总餐次等资料与公式，但不写日期 1、也不新建"
+            f"日期列；如需当天送餐，请协作者先在云端补上当天日期列并标 1{note}")
+        if not plan.date_cols:
+            plan.warnings.append(
+                "日期区间里没有其它日期列：本次不生成已出餐/剩余餐公式")
+    else:
+        plan.target_col, plan.target_header = found[0] + 1, found[1]
+        if not plan.date_cols:
+            plan.warnings.append("日期区间里一个日期列都没读到，已拒绝写入")
+            return plan
 
     # 结构性校验：表头必须能读出姓名、电话、类型、餐种、总餐次。
     # 缺任何一项通常意味着表头被人改乱了（例如某列表头被覆盖成了日期），
@@ -798,10 +811,14 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
             if row:
                 # 云端已有这一行：总餐次 = 现值 + 本次增量（累加，不是绝对值）
                 before = _as_int(grid.get((row - 1, total_col - 1))) if total_col else 0
-                raw_mark = str(grid.get((row - 1, plan.target_col - 1), "") or "").strip()
-                already = raw_mark == CELL_MARK
-                # 协作者写的其它值（例如 0 = 当天不送）是他的明确决定，只读不写。
-                occupied = "" if (already or not raw_mark) else raw_mark
+                if plan.target_missing:
+                    already = False
+                    occupied = ""
+                else:
+                    raw_mark = str(grid.get((row - 1, plan.target_col - 1), "") or "").strip()
+                    already = raw_mark == CELL_MARK
+                    # 协作者写的其它值（例如 0 = 当天不送）是他的明确决定，只读不写。
+                    occupied = "" if (already or not raw_mark) else raw_mark
                 want = before + added
                 change = Change(kind="existing", name=order.name, phone=order.phone,
                                 row=row, delta=want - before, target_col=plan.target_col,
@@ -813,7 +830,8 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
                                 slot=slot, pre_row=row, cloud_row=row,
                                 cloud_before_rows=tuple(cloud_rows),
                                 order_no=str(order.order_no or "").strip(),
-                                address_in_sheet=str(address_of.get(row, "") or "").strip())
+                                address_in_sheet=str(address_of.get(row, "") or "").strip(),
+                                target_missing=plan.target_missing)
                 # 半成品行自愈：上次中断可能留下缺「类型/餐种/公式」的行，本次补齐。
                 change.fill_type = bool(
                     type_col and order.meal_type
@@ -987,7 +1005,8 @@ def _build_sheet_plan(cli: KdocsCli, *, sheet: str, orders: Sequence[CloudOrder]
                         ledger_prev=None,
                         local_rows=tuple(order.rows) or ((order.row,) if order.row else ()),
                         slot=slot, pre_row=pre_row,
-                        order_no=str(order.order_no or "").strip())
+                        order_no=str(order.order_no or "").strip(),
+                        target_missing=plan.target_missing)
         plan.changes.append(change)
         final_rows_by_key.setdefault(key, {})[slot] = row
     plan.final_rows = {key: tuple(rows[i] for i in sorted(rows))
@@ -1012,6 +1031,7 @@ def build_plan(cli: KdocsCli, *, local_orders: Mapping[str, Sequence[CloudOrder]
                run_date: _dt.date | None = None,
                address_order: Mapping[str, Sequence[str]] | None = None,
                sort_enabled: bool = True,
+               fill_missing_date_sheets: Iterable[str] | None = None,
                log: Callable[[str], Any] | None = None) -> list[SheetPlan]:
     """只读云端，生成写入计划（不写任何东西）。
 
@@ -1025,6 +1045,8 @@ def build_plan(cli: KdocsCli, *, local_orders: Mapping[str, Sequence[CloudOrder]
     ``Executor.map`` 保证 ``plans`` 仍严格按 ``local_orders`` 的顺序产出。
     """
     order_map = address_order or {}
+    fill_missing = {str(sheet) for sheet in (fill_missing_date_sheets or ())
+                    if str(sheet or "").strip()}
     # 先滤掉配置里没有 file_id 的子表：这一步不产生任何云端调用，串行版本对它们
     # 也是一个请求都不发，因此挪到并发之前不改变任何可观测行为。
     items: list[tuple[str, Sequence[CloudOrder], Mapping[str, str]]] = []
@@ -1053,7 +1075,8 @@ def build_plan(cli: KdocsCli, *, local_orders: Mapping[str, Sequence[CloudOrder]
                                  target=target, run_date=run_date,
                                  order_map=order_map, sort_enabled=sort_enabled,
                                  ledger=ledger,
-                                 prefetch=prefetch.get(file_id) if prefetch else None)
+                                 prefetch=prefetch.get(file_id) if prefetch else None,
+                                 fill_missing_date=sheet in fill_missing)
 
     if len(items) <= 1:
         # 没有可重叠的往返，直接顺序执行，省掉线程池开销。
@@ -1112,14 +1135,18 @@ def _local_rows_text(change: Change) -> str:
 
 def _change_lines(change: Change) -> list[str]:
     """把一条变更渲染成 1~2 行预览文字（用户靠它决定"要不要真的上传"）。"""
+    missing_note = ("（云端无目标日期列：只补齐资料，不写日期 1）"
+                    if change.target_missing else "")
     if change.kind == "new":
         # 同一个人的第 2、3…行是"这天多加的餐"，写清第几行，用户核对方便。
         slot_note = f"第 {change.slot} 行：" if change.slot > 1 else ""
+        date_part = "" if change.target_missing else f"、日期格 {CELL_MARK}"
         return [f"    + 新增 {change.name}（{change.phone}）{slot_note}"
                 f"总餐次 {change.total_after}（{_local_rows_text(change)}）"
-                f"、日期格 {CELL_MARK} → {change.detail}"]
+                f"{date_part} → {change.detail}{missing_note}"]
     if not change.needs_write:
-        lines = [f"    ≈ {change.name}：本次不需要改动（总餐次 {change.total_after}）"]
+        lines = [f"    ≈ {change.name}：本次不需要改动（总餐次 {change.total_after}）"
+                 f"{missing_note}"]
     else:
         added = change.total_after - change.total_before
         if change.ledger_prev is None:
@@ -1128,11 +1155,12 @@ def _change_lines(change: Change) -> list[str]:
             why = f"本批本地 {change.ledger_prev}→{change.local_meals} 餐，+{added}"
         else:
             why = f"本批本地 {change.local_meals} 餐已同步过，+0"
-        cell = "" if (change.target_ok or change.target_blocked) else f"，日期格 {CELL_MARK}"
+        cell = ("" if (change.target_ok or change.target_blocked or change.target_missing)
+                else f"，日期格 {CELL_MARK}")
         slot_note = f"第 {change.slot} 行 " if change.slot > 1 else ""
         lines = [f"    · {change.name}（{change.phone}）{slot_note}"
                  f"总餐次 {change.total_before}→{change.total_after}"
-                 f"（{why}；{_local_rows_text(change)}）{cell}"]
+                 f"（{why}；{_local_rows_text(change)}）{cell}{missing_note}"]
     if change.target_blocked:
         lines.append(f"        ⛔ 日期格协作者已写「{change.target_occupied}」"
                      f"（当天不送），本次不改这一格；要送请先在云端改回 1")
@@ -1145,6 +1173,8 @@ def format_plan(plans: Iterable[SheetPlan]) -> str:
         head = f"【{plan.sheet}】目标日期 {plan.target_date} "
         if plan.target_col:
             head += f"→ 第 {plan.target_col} 列（{plan.target_header}）"
+        elif plan.target_missing:
+            head += "（云端无目标日期列：仅补齐资料，不写日期 1）"
         lines.append(head)
         if plan.blocked_reason:
             lines.append("    ⛔ 本次未写入这张表（一个格子都没动）")

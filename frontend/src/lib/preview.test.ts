@@ -30,7 +30,6 @@ function preview(overrides: Partial<WpsPreviewResult> = {}): WpsPreviewResult {
     fingerprint: { local_sha256: 'a', context: 'b', plan: 'c' },
     target_tables: { 东湖中餐: { file_id: 'F1' } },
     target_date: '2026-09-19',
-    test_mode: true,
     tables: [
       {
         sheet: '东湖中餐', file_id: 'F1', target_date: '2026-09-19', target_col: 7,

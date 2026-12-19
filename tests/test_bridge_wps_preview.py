@@ -3,11 +3,8 @@
 它是「云文档同步」的**预览**入口 —— 用户看着它输出的内容决定要不要真的上传。
 两个方向都危险：
 
-* **guard 漏了**：带着未授权 / 没选排单表 / 测试副本没配好的状态去读云端；
+* **guard 漏了**：带着未授权 / 没选排单表 / 未配置目标表的状态去读云端；
 * **guard 多了或搞错**：把本该能预览的情况挡掉，用户只能盲传。
-
-其中一条是**安全属性**：测试模式下必须把 ``marker_enabled`` **强制关掉**。
-协作者的通讯记号写在正式表上，测试模式若把它也写了，等于在别人的正式表里留下痕迹。
 
 另外它是**只读**的：不写云端、不动本地账本。这一点也要钉住。
 """
@@ -97,7 +94,7 @@ def test_unconfigured_tables_are_refused(preview_env):
     got = bridge.wps_preview()
 
     assert got["ok"] is False
-    assert "测试文件 id" in got["reason"]
+    assert "尚未配置" in got["reason"]
 
 
 def test_effective_tables_error_is_surfaced(preview_env):
@@ -159,28 +156,16 @@ def test_unexpected_exception_is_reported_not_raised(preview_env):
     assert got["reason"] == "KeyError: 'bad workbook'", "要带异常类型，便于排查"
 
 
-# ----------------------------------------------------------------------
-# 安全属性：测试模式下强制关掉通讯记号
-# ----------------------------------------------------------------------
-def test_marker_is_forced_off_in_test_mode(preview_env):
-    """测试模式绝不能写协作者的通讯记号（那是正式表上的东西）。"""
+def test_marker_follows_config(preview_env):
     bridge, captured, _ = preview_env
     bridge._config.wps_marker_enabled = True
-    bridge._config.wps_test_mode = True
-
-    bridge.wps_preview()
-
-    assert captured["build_plan"][0]["marker_enabled"] is False
-
-
-def test_marker_follows_config_outside_test_mode(preview_env):
-    bridge, captured, _ = preview_env
-    bridge._config.wps_marker_enabled = True
-    bridge._config.wps_test_mode = False
 
     bridge.wps_preview()
 
     assert captured["build_plan"][0]["marker_enabled"] is True
+    bridge._config.wps_marker_enabled = False
+    bridge.wps_preview()
+    assert captured["build_plan"][1]["marker_enabled"] is False
 
 
 def test_sort_and_address_order_come_from_config(preview_env):
@@ -237,15 +222,8 @@ def test_success_shape(preview_env):
     assert got["next_action"] == "wps_upload(preview_id)"
     assert got["tables"] and got["tables"][0]["sheet"] == "东湖中餐"
     assert got["operation_id"] == ""
-    # test_mode 如实反映当前配置（注意 AppConfig 默认**开启**测试模式）
-    assert got["test_mode"] == bridge._config.wps_test_mode
+    assert "test_mode" not in got
     assert _dt.date.fromisoformat(got["target_date"])
-
-
-def test_test_mode_flag_is_reported(preview_env):
-    bridge, _, _ = preview_env
-    bridge._config.wps_test_mode = True
-    assert bridge.wps_preview()["test_mode"] is True
 
 
 def test_plan_warnings_are_logged_as_warnings(preview_env):
@@ -365,3 +343,39 @@ def test_consecutive_previews_leave_no_active_operation(preview_env):
     reservation = bridge._operations.try_reserve("order", summary={"title": "订单"})
     assert reservation.granted
     bridge._operations.finish(reservation.operation, status="success")
+
+
+def test_cloud_name_mismatch_is_refused_before_plan(preview_env):
+    bridge, captured, monkeypatch = preview_env
+    monkeypatch.setattr(bridge_module, "effective_tables", lambda _cfg: {
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
+
+    class _NamedCli(_Cli):
+        def file_info(self, file_id):
+            return {"file_id": file_id, "name": "东湖午餐10月.xlsx"}
+
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _NamedCli())
+
+    got = bridge.wps_preview()
+
+    assert got["ok"] is False
+    assert got["status"] == "rejected"
+    assert got["code"] == "effective_tables_error"
+    assert "名称或 file_id 已变化" in got["reason"]
+    assert captured["build_plan"] == []
+
+
+def test_cloud_name_match_allows_preview(preview_env):
+    bridge, captured, monkeypatch = preview_env
+    monkeypatch.setattr(bridge_module, "effective_tables", lambda _cfg: {
+        "东湖中餐": {"name": "东湖午餐9月.xlsx", "file_id": "F1"}})
+
+    class _NamedCli(_Cli):
+        def file_info(self, file_id):
+            return {"file_id": file_id, "name": "东湖午餐9月.xlsx", "drive_id": "D1"}
+
+    monkeypatch.setattr(bridge, "_wps_cli", lambda: _NamedCli())
+
+    got = bridge.wps_preview()
+    assert got["ok"] is True, got
+    assert captured["build_plan"]

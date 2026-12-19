@@ -26,6 +26,8 @@ from app.wps.common import (
     cli_call_count,
     cli_process_count,
     column_name,
+    date_region,
+    find_target_column,
     parse_date_header,
     format_sort_key,
     person_key,
@@ -179,12 +181,16 @@ def read_person_rows(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
 
 def _target_before(change: Change) -> str:
     """这一槽位在写入前的日期格原值（协作者占位 0 也原样保留）。"""
+    if change.target_missing:
+        return ""
     if change.target_occupied:
         return str(change.target_occupied)
     return CELL_MARK if change.target_ok else ""
 
 
 def _target_expected(change: Change) -> str:
+    if change.target_missing:
+        return ""
     if change.target_occupied:
         return str(change.target_occupied)
     return CELL_MARK
@@ -324,6 +330,7 @@ def _intent_for_change(plan: SheetPlan, change: Change, index: int) -> dict[str,
         "target_before": _target_before(change),
         "target_expected": _target_expected(change),
         "target_occupied": str(change.target_occupied or ""),
+        "target_missing": bool(change.target_missing),
         "address": str(change.address or ""),
         "meal_type": str(change.meal_type or ""),
         "meal_kind": str(change.meal_kind or ""),
@@ -375,6 +382,7 @@ def _build_journal_record(plan: SheetPlan, worksheet_id: int, marker_enabled: bo
         "target_date": plan.target_date.isoformat() if plan.target_date else "",
         "target_col": int(plan.target_col or 0),
         "target_header": str(plan.target_header or ""),
+        "target_missing": bool(plan.target_missing),
         "weekday_number": int(plan.weekday_number or 0),
         "marker_enabled": bool(marker_enabled),
         "marker_col": int(plan.marker_col or 0),
@@ -729,6 +737,13 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
     if plan.target_date and plan.target_col and combined_span is None:
         add("header", HEADER_ROW - 1, HEADER_ROW - 1,
             plan.target_col - 1, plan.target_col - 1)
+    missing_header_bounds: tuple[int, int] | None = None
+    if plan.target_missing and plan.target_date:
+        date_lo, date_hi = date_region(plan.columns)
+        if date_lo <= date_hi:
+            missing_header_bounds = (date_lo, date_hi)
+            add("missing_date_header", HEADER_ROW - 1, HEADER_ROW - 1,
+                date_lo - 1, date_hi - 1)
     if existing and wanted_rows and combined_span is None:
         lo, hi = min(wanted_rows), max(wanted_rows)
         add("existing", lo - 1, hi - 1,
@@ -771,6 +786,17 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
         text = str(header.get((HEADER_ROW - 1, plan.target_col - 1), "") or "")
         if parse_date_header(text) != wanted:
             problems.append(f"目标表头已变化：第 {plan.target_col} 列现在是「{text}」")
+    if missing_header_bounds is not None:
+        header_grid = grid_of("missing_date_header")
+        header = {col: text for (row, col), text in header_grid.items()
+                  if row == HEADER_ROW - 1}
+        hit = find_target_column(header, plan.target_date,
+                                 col_from=missing_header_bounds[0],
+                                 col_to=missing_header_bounds[1])
+        if hit is not None:
+            problems.append(
+                f"云端已出现目标日期列（第 {hit[0] + 1} 列「{hit[1]}」），"
+                f"与预览时不同；请重新预览")
     if existing and wanted_rows:
         grid = combined if combined is not None else grid_of("existing")
         for change in existing:
@@ -792,12 +818,13 @@ def _precheck_plan_before_write(cli: KdocsCli, plan: SheetPlan,
                 if actual_total != int(change.total_before):
                     problems.append(
                         f"{change.name}：总餐次已从 {change.total_before} 变为 {actual_total}")
-            actual_target = str(
-                grid.get((row - 1, plan.target_col - 1), "") or "").strip()
-            if actual_target != _target_before(change):
-                problems.append(
-                    f"{change.name}：目标日期格已变化（原「{_target_before(change)}」"
-                    f"现「{actual_target}」）")
+            if plan.target_col:
+                actual_target = str(
+                    grid.get((row - 1, plan.target_col - 1), "") or "").strip()
+                if actual_target != _target_before(change):
+                    problems.append(
+                        f"{change.name}：目标日期格已变化（原「{_target_before(change)}」"
+                        f"现「{actual_target}」）")
 
     if new_changes:
         # 新增行安全复核必须读“实际云端现有行”，不能只看 plan.append_row-1；
@@ -1145,7 +1172,8 @@ def _apply_one_plan(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
             if change.fill_kind and plan.columns.get("kind"):
                 cells.append({"row": change.row, "col": plan.columns["kind"],
                               "value": change.meal_kind})
-        if not change.target_ok and not change.target_blocked:
+        if (plan.target_col and not change.target_missing
+                and not change.target_ok and not change.target_blocked):
             cells.append({"row": change.row, "col": change.target_col,
                           "value": CELL_MARK})
     formula_cells = formula_cells_for_new_rows(
@@ -1183,7 +1211,9 @@ def _apply_one_plan(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
                            if int(cell["row"]) >= FIRST_DATA_ROW})
     if rows_written:
         lo, hi = rows_written[0] - 1, rows_written[-1] - 1
-        verify_cols = {plan.target_col}
+        verify_cols: set[int] = set()
+        if plan.target_col:
+            verify_cols.add(plan.target_col)
         if plan.columns.get("total"):
             verify_cols.add(plan.columns["total"])
         if plan.columns.get("name"):
@@ -1230,10 +1260,11 @@ def _apply_one_plan(cli: KdocsCli, plan: SheetPlan, worksheet_id: int, *,
                 if got_name != str(change.name).strip():
                     problems.append(f"第 {change.row} 行应为「{change.name}」，"
                                     f"实际「{got_name}」")
-            got_mark = str(back.get((change.row - 1, plan.target_col - 1), "")).strip()
-            want_mark = change.target_occupied or CELL_MARK
-            if got_mark != want_mark:
-                problems.append(f"{change.name}: 目标列应为 {want_mark}，实际 {got_mark!r}")
+            if plan.target_col and not change.target_missing:
+                got_mark = str(back.get((change.row - 1, plan.target_col - 1), "")).strip()
+                want_mark = change.target_occupied or CELL_MARK
+                if got_mark != want_mark:
+                    problems.append(f"{change.name}: 目标列应为 {want_mark}，实际 {got_mark!r}")
             if plan.columns.get("total"):
                 got_total = _as_int(back.get((change.row - 1,
                                               plan.columns["total"] - 1)))
@@ -1743,7 +1774,7 @@ def _apply_plan_impl(cli: KdocsCli, plans: Iterable[SheetPlan], *,
         # 「需要人工核对」报出来，不能被一个 skipped 悄悄盖过（与桌面端
         # _guard_block_reason 的顺序一致）。
         guard = _sheet_guard_reason(plan, journal, operation_id)
-        if not plan.target_col and not guard:
+        if not plan.target_col and not plan.target_missing and not guard:
             pre_items[index] = {"sheet": plan.sheet, "status": "skipped",
                                 "reason": "未找到目标日期列", "uncertain": False,
                                 "next_action": "none", "problems": []}

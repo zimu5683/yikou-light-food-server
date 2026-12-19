@@ -122,7 +122,7 @@ test('R6-9：blocked_concurrent 权威视图与 legacy 回退都显示“另一�
 
 test('R6 §9：新增只读入口 mode 有中文名', () => {
   assert.equal(operationModeLabel('wps_preview'), '云文档预览')
-  assert.equal(operationModeLabel('wps_check_copies'), '云文档副本核对')
+  assert.equal(operationModeLabel('wps_search_tables'), '云表格搜索')
   assert.equal(operationModeLabel('sss_day_orders'), '云端当天名单读取')
   // 未登记的 mode 仍回退原文，不显示 undefined。
   assert.equal(operationModeLabel('brand_new_mode'), 'brand_new_mode')

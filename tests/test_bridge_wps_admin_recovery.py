@@ -251,9 +251,16 @@ def test_w3_cloud_untouched_cannot_clear_unproven_write(recovery_env, monkeypatc
     assert journal.has_guard(_TARGET_DATE, _FILE_ID) is False
 
 
-def test_w3_cloud_decision_without_cli_is_clearly_reported(recovery_env):
+def test_w3_cloud_decision_without_cli_is_clearly_reported(recovery_env, monkeypatch):
     """没有 kdocs-cli 时，需要读云端的决策必须明确报 cli_unavailable，而不是假装成功。"""
+    from app.wps.sync import WpsCloudError
+
     env = recovery_env
+
+    def no_cli():
+        raise WpsCloudError("kdocs-cli 未找到")
+
+    monkeypatch.setattr(env["bridge"], "_wps_cli", no_cli)
     got = env["bridge"].wps_recovery_resolve({
         "operation_id": env["operation_id"],
         "decision": "cloud_verified",

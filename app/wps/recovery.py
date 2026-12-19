@@ -127,11 +127,12 @@ def classify_journal_sheet(cli: KdocsCli,
         file_id = str(record.get("file_id") or "")
         worksheet_id = int(record.get("worksheet_id") or 0)
         target_col = int(record.get("target_col") or 0)
+        target_missing = bool(record.get("target_missing"))
         columns = record.get("columns") or {}
         intent_list = record.get("intents") or []
         if not isinstance(columns, Mapping) or not isinstance(intent_list, list):
             return _uncertain("journal_invalid")
-        if not file_id or not worksheet_id or not target_col:
+        if not file_id or not worksheet_id or (not target_col and not target_missing):
             return _uncertain("journal_invalid")
         target = _dt.date.fromisoformat(str(record.get("target_date") or ""))
     except (TypeError, ValueError) as exc:
@@ -158,7 +159,9 @@ def classify_journal_sheet(cli: KdocsCli,
     row_from = HEADER_ROW - 1
     row_to = max([FIRST_DATA_ROW, *base_rows]) + 10
     row_to = min(row_to, MAX_SCAN_ROW)
-    cols = [name_col, phone_col, target_col]
+    cols = [name_col, phone_col]
+    if target_col:
+        cols.append(target_col)
     cols += [c for c in (address_col, type_col, kind_col, total_col, served_col, left_col)
              if c]
     cols += [int(c) for c in (record.get("date_cols") or []) if int(c or 0) > 0]
@@ -171,12 +174,13 @@ def classify_journal_sheet(cli: KdocsCli,
     try:
         grid = _read_region(cli, file_id, worksheet_id, row_from, row_to,
                             col_from, col_to)
-        header_text = _cell(grid, HEADER_ROW, target_col)
-        parsed = parse_date_header(header_text)
-        if parsed != (target.month, target.day):
-            return _uncertain(
-                "target_date_mismatch",
-                [f"第 {target_col} 列表头为「{header_text}」，目标日期为 {target.isoformat()}"])
+        header_text = _cell(grid, HEADER_ROW, target_col) if target_col else ""
+        if target_col:
+            parsed = parse_date_header(header_text)
+            if parsed != (target.month, target.day):
+                return _uncertain(
+                    "target_date_mismatch",
+                    [f"第 {target_col} 列表头为「{header_text}」，目标日期为 {target.isoformat()}"])
         formula_needed = any(
             bool(i.get("formula_needed")) for i in intent_list
             if isinstance(i, Mapping))
@@ -326,11 +330,16 @@ def classify_journal_sheet(cli: KdocsCli,
         row = mapped_rows.get(index)
         expected_total = _as_int_field(item, "total_after")
         before_total = _as_int_field(item, "total_before")
-        expected_target = str(item.get("target_expected") or CELL_MARK)
+        item_target_missing = (bool(item.get("target_missing"))
+                               or (target_missing and not target_col))
+        expected_target = str(item.get("target_expected") or "")
+        if not item_target_missing:
+            expected_target = expected_target or CELL_MARK
         before_target = str(item.get("target_before") or "")
         kind = str(item.get("kind") or "")
         actual_total = _as_int(_cell(grid, row or 0, total_col)) if (row and total_col) else None
-        actual_target = _cell(grid, row or 0, target_col) if row else ""
+        actual_target = (_cell(grid, row or 0, target_col)
+                         if (row and target_col and not item_target_missing) else "")
         actual_type = _cell(grid, row or 0, type_col) if (row and type_col) else ""
         actual_kind = _cell(grid, row or 0, kind_col) if (row and kind_col) else ""
         actual_address = address_by_row.get(row or 0, "") if row else ""
@@ -420,6 +429,7 @@ def classify_journal_sheet(cli: KdocsCli,
             "target_before": before_target,
             "target_expected": expected_target,
             "target_occupied": str(item.get("target_occupied") or ""),
+            "target_missing": bool(item_target_missing),
             "actual_total": actual_total,
             "actual_target": actual_target,
             "actual_type": actual_type,
@@ -467,6 +477,7 @@ def classify_journal_sheet(cli: KdocsCli,
             "worksheet_id": worksheet_id,
             "target_col": target_col,
             "target_header": header_text,
+            "target_missing": bool(target_missing),
             "columns": {str(key): int(value or 0)
                         for key, value in (columns or {}).items()},
             "date_cols": [int(c) for c in (record.get("date_cols") or [])
